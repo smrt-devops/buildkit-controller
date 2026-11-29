@@ -113,6 +113,7 @@ impl Settings {
 
 /// The YAML file.
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Config {
     /// Namespaces whose pools, pods and claims the controller watches; `[]` =
@@ -144,6 +145,7 @@ pub struct Config {
 
 /// `listen`.
 #[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(deny_unknown_fields, default)]
 pub struct Listen {
     /// HTTPS API.
@@ -166,6 +168,7 @@ impl Default for Listen {
 
 /// `api`: limits of the `listen.api` listener.
 #[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Api {
     /// Open API connections per replica; more are closed on accept.
@@ -189,6 +192,7 @@ impl Default for Api {
 /// `api.proxyProtocol` and `edge.proxyProtocol`: PROXY protocol v2, read only
 /// from `trustedCIDRs` (see [`crate::net::ProxyProtocol`]).
 #[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct ProxyProtocol {
     /// Off by default: every connection counts as its socket peer.
@@ -236,6 +240,7 @@ impl ProxyProtocol {
 
 /// `kube`.
 #[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Kube {
     /// Timeout of every non-watch API call. Must be below the client read
@@ -254,6 +259,7 @@ impl Default for Kube {
 
 /// `leaderElection`.
 #[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct LeaderElection {
     /// Lease object name.
@@ -279,6 +285,7 @@ impl Default for LeaderElection {
 
 /// `pki`.
 #[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Pki {
     /// CA Secret name.
@@ -291,6 +298,7 @@ pub struct Pki {
 /// `pki.testLeafLifetimes` (TEST ONLY): makes leaf renewals happen within
 /// minutes. CA lifetimes are never affected.
 #[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TestLeafLifetimes {
     /// Worker serving cert validity (production 30 days).
@@ -314,6 +322,7 @@ impl Default for Pki {
 
 /// `edge`.
 #[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Edge {
     /// `tcp://host:port` returned to clients, or empty: clients then tunnel
@@ -391,6 +400,7 @@ pub const EDGE_MAX_CONNECTIONS: u32 = 2000;
 
 /// `edge.tls`.
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct EdgeTls {
     /// `""` = self-issued.
@@ -399,6 +409,7 @@ pub struct EdgeTls {
 
 /// `auth`.
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Auth {
     /// OIDC issuers.
@@ -409,6 +420,7 @@ pub struct Auth {
 
 /// One OIDC issuer.
 #[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Oidc {
     /// Exact `iss`, https only.
@@ -465,6 +477,7 @@ impl Oidc {
 
 /// `auth.serviceAccount`.
 #[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct ServiceAccountAuth {
     /// Enabled.
@@ -490,6 +503,7 @@ impl Default for ServiceAccountAuth {
 
 /// `workerNetwork`.
 #[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct WorkerNetwork {
     /// Denied CIDRs.
@@ -532,6 +546,7 @@ impl Default for WorkerNetwork {
 
 /// `workerNetwork.dns`.
 #[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Dns {
     /// DNS pods namespace.
@@ -557,6 +572,7 @@ pub const MAX_CONNECTION_LIFETIME: Duration = Duration::from_mins(24 * 60 + 5);
 
 /// `shutdown`.
 #[derive(Clone, Debug, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Shutdown {
     /// Pause between going unready and closing listeners.
@@ -577,6 +593,7 @@ impl Default for Shutdown {
 
 /// `claims`.
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(deny_unknown_fields, default)]
 pub struct Claims {
     /// Tenant namespaces whose in-cluster claims are served, besides the
@@ -588,6 +605,7 @@ pub struct Claims {
 /// `registry`: where workers reach the built-in cache registry. Unset, allocations
 /// carry no cache flags and workers get no registry entry.
 #[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(feature = "fixtures", derive(serde::Serialize, schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Registry {
     /// `<host>:<port>` of the registry Service, for example
