@@ -2,7 +2,7 @@
 # Allocate one BuildKit worker from buildkit-controller, expose it as a buildx
 # remote builder, run a command, and release on exit.
 #
-#   TOKEN=<oidc or sa token> API=https://bk.example.com:8443 POOL=ci/amd64 \
+#   TOKEN=<oidc or sa token> API=https://bk.example.com POOL=ci/amd64 \
 #     sh buildkit-allocate.sh sh -c 'docker buildx build --builder "$BUILDER" .'
 #
 # The builder name is exported to the command as $BUILDER, and the build cache
@@ -125,7 +125,7 @@ trap 'exit 143' TERM
 # stay inside the default + 60 s. A server that does not report it leaves QUEUE_TIMEOUT unset.
 # A pool entry with queueTimeoutSeconds marks the current server (CURRENT=1), which answers a POST
 # within about 20 s: its POST gets a 40 s limit. v0.1.0 holds the POST open through the queue wait, so
-# without the field the POST keeps the whole budget (upgrade shim; drop it in the release after 0.2.0).
+# without the field the POST keeps the whole budget (v0.1.0 upgrade shim).
 POOL_QT=
 idem "list pools" 60 "$API/v1/pools"
 if [ "$code" = 200 ]; then

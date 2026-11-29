@@ -1,7 +1,7 @@
 # A BuildKitClaim and a pod that builds through it. The claim and the pod run in `apps`,
 # not in the pool namespace `ci`, which holds no other workloads. Needs the chart installed
-# with `apps` in `claims.namespaces`, and a pool in `ci`
-# whose access rules admit the `apps` namespace, for example:
+# with `apps` in `claims.namespaces`, and the pool `minimal` from pool-minimal.yaml
+# with an access rule that admits the `apps` namespace:
 #
 #   spec:
 #     access:
@@ -18,7 +18,7 @@ metadata:
   name: build-42
   namespace: apps
 spec:
-  poolRef: {namespace: ci, name: default}
+  poolRef: {namespace: ci, name: minimal}
   ttl: 30m
 ---
 # In Tekton, this is one step that mounts the Secret as a workspace or volume.

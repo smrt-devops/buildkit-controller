@@ -3,7 +3,7 @@ description: Allocate BuildKit workers from a buildkit-controller and expose the
 author: smrt-devops
 inputs:
   url:
-    description: Controller API base URL, e.g. https://bk.example.com:8443
+    description: Controller API base URL, e.g. https://bk.example.com (add :8443 when the chart exposes the API with a LoadBalancer Service).
     required: true
   pools:
     description: Pools to allocate, one <namespace>/<pool> per entry (comma or newline separated).
@@ -13,7 +13,7 @@ inputs:
     required: false
   queue-timeout:
     description: >-
-      How long to wait in the queue, e.g. 300 or 5m (default is the pool default). Also bounds the whole allocation: the Action keeps polling a queued allocation and retrying a 503 with Retry-After, or a queue timeout that ran out, for at most this long (the pool default when unset) plus 60 seconds.
+      How long to wait in the queue, e.g. 300 or 5m (default is the pool default). Also bounds the whole allocation: the Action keeps polling a queued allocation, and retrying 5xx answers, connection failures and a queue timeout that ran out, for at most this long (the pool default when unset) plus 60 seconds.
     required: false
   audience:
     description: OIDC token audience.
@@ -30,10 +30,10 @@ inputs:
     required: false
     default: auto
   cache-key:
-    description: Cache tag, so one repository can keep several caches, 1 to 63 of [A-Za-z0-9._-] (default the pool name).
+    description: Cache tag, so one repository can keep several caches, 1 to 63 of [A-Za-z0-9._-], starting and ending with a letter or digit (default the pool name).
     required: false
   cache-mode:
-    description: Overrides the mode in cache-to, max or min.
+    description: max or min, replacing the controller's mode=max in cache-to (default max).
     required: false
   cache-from:
     description: Extra --cache-from values, one per line, added after the ones the controller returns.
