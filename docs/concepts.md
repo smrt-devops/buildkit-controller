@@ -2,8 +2,6 @@
 
 This page defines the terms the rest of the site uses. It has no procedures. [Architecture](explanation/architecture.md) explains how the parts work together.
 
-<a id="two-crds"></a>
-
 ## Pool
 
 A `BuildKitPool` (short name `bkp`) is a namespaced resource that describes one set of identical workers. It sets the platforms, the pod template, how many pods to keep warm (`scaling.min`, or a time-of-day schedule) and the most it may run (`scaling.max`), allocation lifetimes and queue limits, worker egress, cache settings, and the access rules that decide who may use it. A pool with no access rules admits nobody.
