@@ -6,7 +6,9 @@
 //! stopped naming it, so no write can race a delete of the same key. Store
 //! I/O happens outside the index lock, a [`std::sync::Mutex`] that no await
 //! may cross. Deletes run after the lock is released; one that fails goes on
-//! the store's one retry list, which the next collection deletes first.
+//! the store's one retry list, which the next collection deletes first. A
+//! commit reads the upload quota while it holds the index lock, so the quota
+//! lock is never held while taking the index lock.
 //!
 //! A blob is visible in a repository only through a link, so one scope
 //! cannot read another's cache by digest. Links live in memory: [`Store::open`]
@@ -123,6 +125,8 @@ pub enum StoreError {
     ManifestBlobUnknown(Digest),
     #[error("open uploads hold all the upload space")]
     UploadSpace,
+    #[error("the store is full until the next garbage collection")]
+    Full,
     #[error("uploads hold every part buffer; try again")]
     PartsBusy,
     #[error("request body stalled")]
@@ -208,6 +212,69 @@ pub(super) struct Repo {
 pub(super) struct Index {
     pub blobs: HashMap<Digest, Blob>,
     pub repos: BTreeMap<String, Repo>,
+    /// The bytes of all blobs.
+    bytes: u64,
+    /// Links, manifests, manifest references and tags: the entries that
+    /// [`gc::ENTRY_COST`] is charged for.
+    entries: u64,
+}
+
+impl Index {
+    /// Blob bytes and entries, as garbage collection charges them.
+    fn charged(&self) -> u64 {
+        self.bytes
+            .saturating_add(self.entries.saturating_mul(gc::ENTRY_COST))
+    }
+
+    /// Counts [`Self::bytes`] and [`Self::entries`] afresh.
+    fn recount(&mut self) {
+        self.bytes = self.blobs.values().map(|b| b.size).sum();
+        self.entries = self
+            .repos
+            .values()
+            .map(|r| {
+                let manifests: usize = r.manifests.values().map(|m| 1 + m.refs.len()).sum();
+                (r.links.len() + r.tags.len() + manifests) as u64
+            })
+            .sum();
+    }
+
+    /// What committing blob `d` of `size` bytes into `repo` adds.
+    fn blob_charge(&self, repo: &str, d: &Digest, size: u64) -> u64 {
+        let bytes = if self.blobs.contains_key(d) { 0 } else { size };
+        let linked = self
+            .repos
+            .get(repo)
+            .is_some_and(|r| r.links.contains_key(d));
+        bytes + if linked { 0 } else { gc::ENTRY_COST }
+    }
+
+    /// What installing manifest `d` of `repo`, with its body of `size`
+    /// bytes, its `refs` and `tag`, adds.
+    fn manifest_charge(
+        &self,
+        repo: &str,
+        d: &Digest,
+        size: u64,
+        refs: &[Digest],
+        tag: Option<&str>,
+    ) -> u64 {
+        let bytes = if self.blobs.contains_key(d) { 0 } else { size };
+        let r = self.repos.get(repo);
+        let linked = |x: &Digest| r.is_some_and(|r| r.links.contains_key(x));
+        let links = std::iter::once(d)
+            .chain(refs)
+            .filter(|x| !linked(x))
+            .count();
+        let manifest = if r.is_some_and(|r| r.manifests.contains_key(d)) {
+            0
+        } else {
+            1 + refs.len()
+        };
+        let tag = tag.filter(|t| !r.is_some_and(|r| r.tags.contains_key(*t)));
+        let entries = (links + manifest + usize::from(tag.is_some())) as u64;
+        bytes.saturating_add(entries.saturating_mul(gc::ENTRY_COST))
+    }
 }
 
 /// An upload in progress. Its bytes go to `data/<id>`: on the volume as one
@@ -309,6 +376,11 @@ pub struct StoreLimits {
     /// Bytes all open uploads may hold together. One worker may hold a
     /// quarter of it, and never less than one largest blob.
     pub max_upload_bytes: u64,
+    /// The budget of the whole store, as garbage collection charges it.
+    /// Between collections the store may pass it by the upload space and no
+    /// more: a commit that would take the store and the open uploads past
+    /// `max_size + max_upload_bytes` is refused.
+    pub max_size: u64,
 }
 
 /// What one owner's open uploads hold.
@@ -363,45 +435,60 @@ async fn abort_part(mut part: Box<dyn MultipartUpload>) {
     }
 }
 
-/// Digests a manifest references: `config`, and the `layers`, `manifests`
-/// and `blobs` entries.
+impl<'de> serde::Deserialize<'de> for Digest {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = <String as serde::Deserialize>::deserialize(d)?;
+        s.parse()
+            .map_err(|()| serde::de::Error::custom(format!("unsupported digest {s}")))
+    }
+}
+
+/// The fields of a manifest body the store reads. The parser skips every
+/// other field without keeping it, so a body of many annotations costs no
+/// more memory than its references.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestBody {
+    media_type: Option<String>,
+    config: Option<Descriptor>,
+    #[serde(default)]
+    layers: Vec<Descriptor>,
+    #[serde(default)]
+    manifests: Vec<Descriptor>,
+    #[serde(default)]
+    blobs: Vec<Descriptor>,
+}
+
+#[derive(serde::Deserialize)]
+struct Descriptor {
+    digest: Digest,
+}
+
+/// The `mediaType` of a manifest and the digests it references: `config`,
+/// and the `layers`, `manifests` and `blobs` entries.
 pub(super) fn manifest_refs(body: &[u8]) -> Result<(Option<String>, Vec<Digest>), StoreError> {
-    let bad = |m: &str| StoreError::ManifestInvalid(m.to_owned());
-    let v: serde_json::Value =
+    let m: ManifestBody =
         serde_json::from_slice(body).map_err(|e| StoreError::ManifestInvalid(e.to_string()))?;
-    let obj = v.as_object().ok_or_else(|| bad("not a JSON object"))?;
-    let mut refs = Vec::new();
-    let mut add = |d: &serde_json::Value| -> Result<(), StoreError> {
-        let s = d
-            .get("digest")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| bad("descriptor without a digest"))?;
-        refs.push(
-            s.parse()
-                .map_err(|()| StoreError::ManifestInvalid(format!("unsupported digest {s}")))?,
-        );
-        Ok(())
-    };
-    if let Some(c) = obj.get("config") {
-        add(c)?;
-    }
-    for key in ["layers", "manifests", "blobs"] {
-        if let Some(list) = obj.get(key) {
-            for d in list
-                .as_array()
-                .ok_or_else(|| bad("descriptor list is not an array"))?
-            {
-                add(d)?;
-            }
-        }
-    }
+    let mut refs: Vec<Digest> = m
+        .config
+        .into_iter()
+        .chain(m.layers)
+        .chain(m.manifests)
+        .chain(m.blobs)
+        .map(|d| d.digest)
+        .collect();
     refs.sort();
     refs.dedup();
-    let media = obj
-        .get("mediaType")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    Ok((media, refs))
+    refs.shrink_to_fit();
+    Ok((m.media_type, refs))
+}
+
+/// Whether `m` is `type/subtype` in visible ASCII. Each pull sends it back
+/// as a header value, and the record keeps it on one line.
+fn valid_media_type(m: &str) -> bool {
+    m.bytes().all(|b| b.is_ascii_graphic())
+        && m.split_once('/')
+            .is_some_and(|(t, s)| !t.is_empty() && !s.is_empty() && !s.contains('/'))
 }
 
 /// Checks that every ref is a stored blob linked in `repo` or in `fallback`,
@@ -430,11 +517,10 @@ fn borrowed(
 }
 
 fn link(idx: &mut Index, repo: &str, d: &Digest) {
-    idx.repos
-        .entry(repo.to_owned())
-        .or_default()
-        .links
-        .insert(d.clone(), now_secs());
+    let links = &mut idx.repos.entry(repo.to_owned()).or_default().links;
+    if links.insert(d.clone(), now_secs()).is_none() {
+        idx.entries += 1;
+    }
 }
 
 /// Installs `blob` as `d` (or keeps the stored one, returning the keys of
@@ -446,6 +532,7 @@ fn commit(idx: &mut Index, repo: &str, d: &Digest, blob: Blob) -> Vec<Path> {
             Key::Data(blob.id).path(),
         ]
     } else {
+        idx.bytes += blob.size;
         idx.blobs.insert(d.clone(), blob);
         Vec::new()
     };
@@ -469,7 +556,9 @@ fn install(
         link(idx, repo, r);
     }
     let r = idx.repos.entry(repo.to_owned()).or_default();
+    idx.entries += 1 + m.refs.len() as u64;
     if let Some(old) = r.manifests.insert(d.clone(), m) {
+        idx.entries -= 1 + old.refs.len() as u64;
         let key = Key::Record {
             repo: repo.to_owned(),
             digest: d.clone(),
@@ -482,14 +571,17 @@ fn install(
             digest: d.clone(),
             id,
         };
-        if let Some(old) = r.tags.insert(t.clone(), new) {
-            let key = Key::Tag {
-                repo: repo.to_owned(),
-                tag: t,
-                digest: old.digest,
-                id: old.id,
-            };
-            doomed.push(key.path());
+        match r.tags.insert(t.clone(), new) {
+            Some(old) => {
+                let key = Key::Tag {
+                    repo: repo.to_owned(),
+                    tag: t,
+                    digest: old.digest,
+                    id: old.id,
+                };
+                doomed.push(key.path());
+            }
+            None => idx.entries += 1,
         }
     }
     doomed
@@ -561,7 +653,7 @@ impl Store {
             }
         }
         // Links: every manifest and each of its refs that is stored.
-        let Index { blobs, repos } = &mut idx;
+        let Index { blobs, repos, .. } = &mut idx;
         for r in repos.values_mut() {
             let reached: Vec<Digest> = r
                 .manifests
@@ -609,6 +701,7 @@ impl Store {
                 _ => l.doomed.push(key.path()),
             }
         }
+        idx.recount();
 
         Ok(Self {
             os,
@@ -761,7 +854,7 @@ impl Store {
     /// The blob `d` as seen from `repo`. Renews the link.
     pub fn blob(&self, repo: &str, d: &Digest) -> Option<Found> {
         let mut idx = self.index();
-        let Index { blobs, repos } = &mut *idx;
+        let Index { blobs, repos, .. } = &mut *idx;
         let b = blobs.get(d)?;
         *repos.get_mut(repo)?.links.get_mut(d)? = now_secs();
         Some(Found {
@@ -826,6 +919,29 @@ impl Store {
             .min(l.max_upload_bytes)
     }
 
+    /// Fails with [`StoreError::Full`] when adding `add` charged bytes to
+    /// `idx` would take it and the open uploads past the total budget plus
+    /// the upload space. The next collection brings the store back within
+    /// budget, so the same push succeeds after it.
+    fn room(&self, idx: &Index, add: u64) -> Result<(), StoreError> {
+        let uploads = self.quota().bytes;
+        let limit = self
+            .limits
+            .max_size
+            .saturating_add(self.limits.max_upload_bytes);
+        let charged = idx.charged();
+        if charged.saturating_add(uploads).saturating_add(add) <= limit {
+            return Ok(());
+        }
+        warn!(
+            charged_bytes = charged,
+            upload_bytes = uploads,
+            limit_bytes = limit,
+            "the cache store is full; refusing pushes until the next garbage collection"
+        );
+        Err(StoreError::Full)
+    }
+
     /// Takes `n` more upload bytes for `owner`, or fails when the total or
     /// the owner's share would pass its bound.
     fn reserve(&self, owner: &str, n: u64) -> Result<(), StoreError> {
@@ -872,8 +988,24 @@ impl Store {
         let Some(slot) = self.uploads().get(id).cloned() else {
             return Ok(None);
         };
+        self.lock_upload(repo, id, slot)
+    }
+
+    /// Locks `slot`, which the map held as the upload `id`. Expiry may have
+    /// ended the upload since the lookup; once locked, it is checked to be in
+    /// the map still, and nothing else can end it while the lock is held.
+    fn lock_upload(
+        &self,
+        repo: &str,
+        id: &str,
+        slot: Slot,
+    ) -> Result<Option<OwnedMutexGuard<Upload>>, ()> {
         let up = slot.try_lock_owned().map_err(|_| ())?;
-        Ok((up.repo == repo).then_some(up))
+        let open = self
+            .uploads()
+            .get(id)
+            .is_some_and(|s| Arc::ptr_eq(s, OwnedMutexGuard::mutex(&up)));
+        Ok((open && up.repo == repo).then_some(up))
     }
 
     /// Ends the upload `id` and deletes what it received.
@@ -1055,9 +1187,21 @@ impl Store {
             }
             return Err(e);
         }
-        let doomed = commit(&mut self.index(), &repo, want, Blob { size, id: data_id });
-        self.delete(doomed).await;
-        Ok(())
+        let committed = {
+            let mut idx = self.index();
+            self.room(&idx, idx.blob_charge(&repo, want, size))
+                .map(|()| commit(&mut idx, &repo, want, Blob { size, id: data_id }))
+        };
+        match committed {
+            Ok(doomed) => {
+                self.delete(doomed).await;
+                Ok(())
+            }
+            Err(e) => {
+                self.delete(vec![marker, data]).await;
+                Err(e)
+            }
+        }
     }
 
     /// Stores a manifest and, for a tag, points the tag at it. Every blob it
@@ -1072,23 +1216,33 @@ impl Store {
         fallback: Option<&str>,
         reference: &Reference,
         media_type: Option<&str>,
-        body: &[u8],
+        body: Bytes,
     ) -> Result<Digest, StoreError> {
-        let d = Digest::of(body);
+        let d = Digest::of(&body);
         if let Reference::Digest(want) = reference
             && *want != d
         {
             return Err(StoreError::DigestMismatch(want.clone()));
         }
-        let (field, refs) = manifest_refs(body)?;
+        let (field, refs) = manifest_refs(&body)?;
         let media_type = media_type
             .map(str::to_owned)
             .or(field)
             .ok_or_else(|| StoreError::ManifestInvalid("no media type".to_owned()))?;
-        if media_type.contains('\n') {
+        if !valid_media_type(&media_type) {
             return Err(StoreError::ManifestInvalid("bad media type".to_owned()));
         }
-        borrowed(&self.index(), repo, fallback, &refs)?;
+        let tag_name = match reference {
+            Reference::Tag(t) => Some(t.as_str()),
+            Reference::Digest(_) => None,
+        };
+        let size = body.len() as u64;
+        let check = |idx: &Index, refs: &[Digest]| {
+            let borrowed = borrowed(idx, repo, fallback, refs)?;
+            self.room(idx, idx.manifest_charge(repo, &d, size, refs, tag_name))?;
+            Ok::<_, StoreError>(borrowed)
+        };
+        check(&self.index(), &refs)?;
 
         let now = now_secs();
         let data_id = Id::random()?;
@@ -1130,9 +1284,7 @@ impl Store {
             .collect();
         // The data first, so a marker never names a missing object.
         let written = async {
-            self.os
-                .put(&data, PutPayload::from(Bytes::copy_from_slice(body)))
-                .await?;
+            self.os.put(&data, PutPayload::from(body.clone())).await?;
             futures::future::try_join_all(
                 rest.into_iter()
                     .map(|(k, b)| async move { self.os.put(&k, PutPayload::from(b)).await }),
@@ -1147,13 +1299,10 @@ impl Store {
 
         let (outcome, doomed) = {
             let mut idx = self.index();
-            match borrowed(&idx, repo, fallback, &m.refs) {
+            match check(&idx, &m.refs) {
                 Err(e) => (Err(e), keys),
                 Ok(borrowed) => {
-                    let blob = Blob {
-                        size: body.len() as u64,
-                        id: data_id,
-                    };
+                    let blob = Blob { size, id: data_id };
                     let doomed = install(&mut idx, repo, &d, blob, &borrowed, m, tag);
                     (Ok(()), doomed)
                 }
@@ -1167,7 +1316,7 @@ impl Store {
     /// next collection writes it to the record.
     pub fn manifest(&self, repo: &str, reference: &Reference) -> Option<FoundManifest> {
         let mut idx = self.index();
-        let Index { blobs, repos } = &mut *idx;
+        let Index { blobs, repos, .. } = &mut *idx;
         let r = repos.get_mut(repo)?;
         let d = match reference {
             Reference::Tag(t) => r.tags.get(t)?.digest.clone(),
@@ -1235,7 +1384,7 @@ impl Store {
     /// between rounds leaves only what the next open cleans.
     fn apply(&self, budgets: &dyn Budgets, grace: Duration) -> (GcReport, [Vec<Path>; 3]) {
         let mut idx = self.index();
-        let plan = gc::plan(&idx, budgets, now_secs(), grace.as_secs());
+        let plan = gc::plan(&idx, budgets, now_secs(), grace.as_secs(), gc::ENTRY_COST);
         let mut report = GcReport::default();
         let [mut repo_keys, mut markers, mut data] = [Vec::new(), Vec::new(), Vec::new()];
         for (name, d, reason) in &plan.evict {
@@ -1293,6 +1442,7 @@ impl Store {
         }
         idx.repos
             .retain(|_, r| !(r.links.is_empty() && r.manifests.is_empty() && r.tags.is_empty()));
+        idx.recount();
         (report, [repo_keys, markers, data])
     }
 
@@ -1384,10 +1534,14 @@ impl Store {
         }
     }
 
-    /// Every key the index names.
+    /// Every key the index names. Also checks that the index's running
+    /// counts match a fresh count.
     #[cfg(test)]
     pub(super) fn keys(&self) -> std::collections::BTreeSet<String> {
-        let idx = self.index();
+        let mut idx = self.index();
+        let running = (idx.bytes, idx.entries);
+        idx.recount();
+        assert_eq!(running, (idx.bytes, idx.entries), "running counts drifted");
         let mut out = std::collections::BTreeSet::new();
         for (d, b) in &idx.blobs {
             out.insert(Key::Data(b.id.clone()).to_string());
@@ -1487,6 +1641,7 @@ mod tests {
     const LIMITS: StoreLimits = StoreLimits {
         max_blob: 1 << 20,
         max_upload_bytes: 4 << 20,
+        max_size: u64::MAX,
     };
 
     /// Recording a pull is bookkeeping: when the store refuses the write, the
@@ -1500,7 +1655,7 @@ mod tests {
         let body = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#;
         let tag = Reference::Tag("t".into());
         let d = store
-            .put_manifest("ns/p/app", None, &tag, None, body)
+            .put_manifest("ns/p/app", None, &tag, None, Bytes::from_static(body))
             .await
             .unwrap();
         store.set_last_used(1);
@@ -1545,5 +1700,156 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    /// Every manifest shape a cache push sends parses to its media type and
+    /// references, whatever else it holds; a malformed one is refused.
+    #[test]
+    fn manifest_bodies_parse_to_their_references() {
+        let (a, b, c) = (Digest::of(b"a"), Digest::of(b"b"), Digest::of(b"c"));
+        let mut abc = vec![a.clone(), b.clone(), c.clone()];
+        abc.sort();
+        let image = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.buildkit.cacheconfig.v0", "digest": a.to_string(), "size": 1},
+            "layers": [
+                {"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": b.to_string(), "size": 1,
+                 "annotations": {"buildkit/createdat": "x", "containerd.io/uncompressed": c.to_string()}},
+                {"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": c.to_string(), "size": 1},
+                {"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": b.to_string(), "size": 1},
+            ],
+            "annotations": {"k": "v"},
+            "subject": {"mediaType": "x/y", "digest": "sha512:00", "size": 1},
+        });
+        let index = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": a.to_string(), "size": 1,
+                           "platform": {"architecture": "amd64", "os": "linux"}}],
+        });
+        let docker = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+            "config": {"digest": a.to_string()},
+            "layers": [{"digest": b.to_string()}, {"digest": c.to_string()}],
+        });
+        let artifact = serde_json::json!({
+            "mediaType": "application/vnd.oci.artifact.manifest.v1+json",
+            "blobs": [{"digest": c.to_string()}],
+        });
+        let empty = serde_json::json!({"schemaVersion": 2, "manifests": []});
+        let cases = [
+            (
+                image,
+                Some("application/vnd.oci.image.manifest.v1+json"),
+                abc.clone(),
+            ),
+            (
+                index,
+                Some("application/vnd.oci.image.index.v1+json"),
+                vec![a.clone()],
+            ),
+            (
+                docker,
+                Some("application/vnd.docker.distribution.manifest.v2+json"),
+                abc,
+            ),
+            (
+                artifact,
+                Some("application/vnd.oci.artifact.manifest.v1+json"),
+                vec![c],
+            ),
+            (empty, None, vec![]),
+        ];
+        for (body, media, refs) in cases {
+            let got = manifest_refs(&serde_json::to_vec(&body).unwrap()).unwrap();
+            assert_eq!((got.0.as_deref(), got.1), (media, refs), "{body}");
+        }
+        let a = a.to_string();
+        for bad in [
+            "[]".to_owned(),
+            "not json".to_owned(),
+            r#"{"layers":[{"size":1}]}"#.to_owned(),
+            r#"{"layers":{"digest":"x"}}"#.to_owned(),
+            r#"{"config":{"digest":"sha512:00"}}"#.to_owned(),
+            format!(r#"{{"manifests":[{{"digest":"{}"}}]}}"#, a.to_uppercase()),
+            r#"{"mediaType":1}"#.to_owned(),
+        ] {
+            assert!(
+                matches!(
+                    manifest_refs(bad.as_bytes()),
+                    Err(StoreError::ManifestInvalid(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    /// Tags and tiny manifests cost almost no blob bytes, so a pool could
+    /// hold any number of them. Each entry is charged [`gc::ENTRY_COST`],
+    /// and a collection keeps only as many as the budget pays for.
+    #[tokio::test]
+    async fn tags_and_tiny_manifests_count_against_the_budget() {
+        let store = Store::open(Arc::new(InMemory::new()), LIMITS, Parts::Buffered)
+            .await
+            .unwrap();
+        let index = Bytes::from_static(
+            br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#,
+        );
+        for i in 0..100 {
+            let tag = Reference::Tag(format!("t{i}"));
+            store
+                .put_manifest("ns/p/app", None, &tag, None, index.clone())
+                .await
+                .unwrap();
+        }
+        for i in 0..50 {
+            let body = format!(r#"{{"mediaType":"x/y","n":{i}}}"#);
+            let tag = Reference::Tag(format!("m{i}"));
+            store
+                .put_manifest("ns/p/app", None, &tag, None, Bytes::from(body))
+                .await
+                .unwrap();
+        }
+        let budget = 20 * gc::ENTRY_COST;
+        let entries = |store: &Store| {
+            let idx = store.index();
+            idx.repos
+                .values()
+                .map(|r| {
+                    let manifests: usize = r.manifests.values().map(|m| 1 + m.refs.len()).sum();
+                    r.links.len() + r.tags.len() + manifests
+                })
+                .sum::<usize>() as u64
+        };
+        assert!(entries(&store) * gc::ENTRY_COST > budget);
+        let b = gc::FixedBudgets {
+            pool: budget,
+            total: u64::MAX,
+        };
+        store.gc(&b, Duration::ZERO).await;
+        let kept = entries(&store);
+        assert!(
+            kept > 0 && kept * gc::ENTRY_COST + store.stats().bytes <= budget,
+            "{kept}"
+        );
+        assert_eq!(store.keys(), store.listed().await);
+    }
+
+    /// Expiry can end an upload after a request has looked it up and before
+    /// the request locks it. The request then finds no upload, so it cannot
+    /// reserve bytes that no later end gives back.
+    #[tokio::test]
+    async fn an_upload_that_expires_before_its_lock_is_gone() {
+        let store = Store::open(Arc::new(InMemory::new()), LIMITS, Parts::Direct)
+            .await
+            .unwrap();
+        let id = store.start_upload("ns/p/app", "w").unwrap().unwrap();
+        let slot = store.uploads().get(&id).cloned().unwrap();
+        assert_eq!(store.expire_uploads(Duration::ZERO).await, 1);
+        assert!(store.lock_upload("ns/p/app", &id, slot).unwrap().is_none());
+        let q = store.quota();
+        assert_eq!((q.bytes, q.owners.len()), (0, 0));
     }
 }

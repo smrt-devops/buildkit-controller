@@ -48,7 +48,9 @@ pub struct RegistryArgs {
     /// and every pool gets `--pool-max-size`.
     #[arg(long, env = "BUILDKIT_CACHE_GRANTS_FILE")]
     pub grants_file: Option<PathBuf>,
-    /// Budget of the whole store, e.g. `40Gi`.
+    /// Budget of the whole store, e.g. `40Gi`. Between garbage collections
+    /// the store may pass it by `--max-upload-size`; a push that would go
+    /// further is refused with 429 until the next collection.
     #[arg(long, env = "BUILDKIT_CACHE_MAX_SIZE", default_value = "40Gi", value_parser = parse_size)]
     pub max_size: u64,
     /// Budget of a pool without `cache.maxSize` (repositories under `<namespace>/<pool>/`).
@@ -58,7 +60,8 @@ pub struct RegistryArgs {
     #[arg(long, env = "BUILDKIT_CACHE_MAX_BLOB_SIZE", default_value = "5Gi", value_parser = parse_size)]
     pub max_blob_size: u64,
     /// Bytes all uploads in progress may hold together; one worker may hold
-    /// a quarter. The store needs room for `--max-size` plus this.
+    /// a quarter. Stored and uploading bytes together never pass
+    /// `--max-size` plus this, so size the volume for that sum.
     #[arg(long, env = "BUILDKIT_CACHE_MAX_UPLOAD_SIZE", default_value = "10Gi", value_parser = parse_size)]
     pub max_upload_size: u64,
     /// Time between garbage collections, e.g. `10m`.

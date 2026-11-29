@@ -36,8 +36,9 @@ use crate::pki::WorkerIdentity;
 
 /// Largest manifest accepted (the reference registry's limit).
 pub const MAX_MANIFEST: usize = 4 << 20;
-/// Manifest bodies buffered at once, each up to [`MAX_MANIFEST`]. A PUT that
-/// finds none free is answered 429 at once.
+/// Manifest bodies buffered and parsed at once, each up to [`MAX_MANIFEST`].
+/// The parse keeps only the references, so a PUT holds at most about twice
+/// its body. A PUT that finds none free is answered 429 at once.
 pub const MANIFEST_PUTS: usize = 16;
 /// The whole manifest body must arrive within this, so a slow sender holds
 /// one of the [`MANIFEST_PUTS`] for no longer.
@@ -161,7 +162,7 @@ impl From<StoreError> for ApiError {
                 "MANIFEST_BLOB_UNKNOWN",
                 e.to_string(),
             ),
-            StoreError::UploadSpace => Self::new(
+            StoreError::UploadSpace | StoreError::Full => Self::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "TOOMANYREQUESTS",
                 e.to_string(),
@@ -728,7 +729,13 @@ async fn put_manifest(
     reg.metrics.received(buf.len() as u64);
     let d = reg
         .store
-        .put_manifest(at.repo, at.fallback, r, media.as_deref(), &buf)
+        .put_manifest(
+            at.repo,
+            at.fallback,
+            r,
+            media.as_deref(),
+            bytes::Bytes::from(buf),
+        )
         .await?;
     empty(
         StatusCode::CREATED,

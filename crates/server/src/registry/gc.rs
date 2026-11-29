@@ -21,11 +21,23 @@
 //!
 //! So recent links count against the budgets like anything else: no amount
 //! of unreferenced uploads can push a pool past its budget or evict more than
-//! a newer manifest of the same size would.
+//! a newer manifest of the same size would. A candidate costs its blob bytes
+//! plus [`ENTRY_COST`] for each link, manifest, reference and tag it adds to
+//! the index, so tags and tiny manifests are bounded by the same budgets.
+//!
+//! The plan runs under the index lock, so requests wait for it; its time
+//! grows with the number of entries, which the entry cost bounds.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::store::{Digest, Index, Repo};
+
+/// What one index entry costs in a budget, on top of the bytes of its blob:
+/// a repository's link to a blob, a manifest, each reference a manifest
+/// holds, and a tag. Each costs a few hundred bytes of memory and, for a
+/// manifest or tag, a key in the store. At this cost the index of a store
+/// within budget takes under 0.5% of the budget in memory.
+pub const ENTRY_COST: u64 = 64 << 10;
 
 /// The byte budgets.
 pub trait Budgets: Send + Sync {
@@ -108,12 +120,30 @@ enum Kind {
 /// `(repository, digest, last used, kind)`.
 type Candidate<'a> = (&'a str, &'a Digest, u64, Kind);
 
+/// The cost of entries beyond their blob bytes.
+struct Entries<'a> {
+    /// [`ENTRY_COST`], or another cost in tests.
+    cost: u64,
+    /// Tags naming each manifest of each repository.
+    tags: HashMap<(&'a str, &'a Digest), u64>,
+}
+
+impl Entries<'_> {
+    /// A manifest's own entries: itself, its references and its tags.
+    fn manifest(&self, name: &str, d: &Digest, refs: usize) -> u64 {
+        let tags = self.tags.get(&(name, d)).copied().unwrap_or(0);
+        1 + refs as u64 + tags
+    }
+}
+
 /// Splits `cands` into those kept within `budget`, newest first, and those
-/// removed.
+/// removed. A candidate costs the bytes of the blobs it adds and
+/// `entries.cost` for each index entry it adds.
 fn fit<'a>(
     idx: &'a Index,
     mut cands: Vec<Candidate<'a>>,
     budget: u64,
+    entries: &Entries<'a>,
 ) -> (Vec<Candidate<'a>>, Vec<Candidate<'a>>) {
     cands.sort_by(|a, b| {
         b.2.cmp(&a.2)
@@ -124,14 +154,17 @@ fn fit<'a>(
     let size = |d: &Digest| idx.blobs.get(d).map_or(0, |b| b.size);
     let mut used: u64 = 0;
     let mut blobs: HashSet<&Digest> = HashSet::new();
+    let mut links: HashSet<(&str, &Digest)> = HashSet::new();
     let mut kept_manifests: HashSet<(&str, &Digest)> = HashSet::new();
     let mut removed_manifests: HashSet<(&str, &Digest)> = HashSet::new();
     let (mut kept, mut removed) = (Vec::new(), Vec::new());
     for c in cands {
         let (name, d, _, kind) = c;
         let fits = match kind {
+            // No manifest reaches this link, so nothing has counted it.
             Kind::Link => {
-                let add = if blobs.contains(d) { 0 } else { size(d) };
+                let bytes = if blobs.contains(d) { 0 } else { size(d) };
+                let add = bytes.saturating_add(entries.cost);
                 let fits = used.saturating_add(add) <= budget;
                 if fits {
                     used += add;
@@ -150,11 +183,25 @@ fn fit<'a>(
                     .copied()
                     .filter(|b| repo.manifests.contains_key(*b))
                     .collect();
-                let add: u64 = reached
+                let bytes: u64 = reached
                     .iter()
                     .filter(|b| !blobs.contains(**b))
                     .map(|b| size(b))
                     .sum();
+                let new_links: Vec<&Digest> = reached
+                    .iter()
+                    .copied()
+                    .filter(|b| repo.links.contains_key(*b) && !links.contains(&(name, *b)))
+                    .collect();
+                let count: u64 = manifests
+                    .iter()
+                    .filter(|b| !kept_manifests.contains(&(name, **b)))
+                    .filter_map(|b| {
+                        Some(entries.manifest(name, b, repo.manifests.get(*b)?.refs.len()))
+                    })
+                    .sum::<u64>()
+                    + new_links.len() as u64;
+                let add = bytes.saturating_add(count.saturating_mul(entries.cost));
                 // A manifest whose closure lost a manifest already cannot be whole.
                 let fits = used.saturating_add(add) <= budget
                     && !manifests
@@ -163,6 +210,7 @@ fn fit<'a>(
                 if fits {
                     used += add;
                     kept_manifests.extend(manifests.into_iter().map(|b| (name, b)));
+                    links.extend(new_links.into_iter().map(|b| (name, b)));
                     blobs.extend(reached);
                 } else {
                     removed_manifests.insert((name, d));
@@ -179,11 +227,19 @@ fn fit<'a>(
     (kept, removed)
 }
 
-/// The collection for `idx` at `now` (unix seconds).
-pub(super) fn plan(idx: &Index, budgets: &dyn Budgets, now: u64, grace: u64) -> Plan {
+/// The collection for `idx` at `now` (unix seconds), with each index entry
+/// costing `entry` bytes ([`ENTRY_COST`] outside tests).
+pub(super) fn plan(idx: &Index, budgets: &dyn Budgets, now: u64, grace: u64, entry: u64) -> Plan {
     let young = |t: u64| now.saturating_sub(t) < grace;
     let mut pools: BTreeMap<&str, Vec<Candidate>> = BTreeMap::new();
+    let mut entries = Entries {
+        cost: entry,
+        tags: HashMap::new(),
+    };
     for (name, repo) in &idx.repos {
+        for t in repo.tags.values() {
+            *entries.tags.entry((name.as_str(), &t.digest)).or_default() += 1;
+        }
         let cands = pools.entry(pool_of(name)).or_default();
         let reached = reach(repo, repo.manifests.keys());
         cands.extend(
@@ -201,11 +257,11 @@ pub(super) fn plan(idx: &Index, budgets: &dyn Budgets, now: u64, grace: u64) -> 
     let mut removed: Vec<(Candidate, Reason)> = Vec::new();
     let mut all = Vec::new();
     for (pool, cands) in pools {
-        let (kept, gone) = fit(idx, cands, budgets.pool(pool));
+        let (kept, gone) = fit(idx, cands, budgets.pool(pool), &entries);
         all.extend(kept);
         removed.extend(gone.into_iter().map(|c| (c, Reason::Pool)));
     }
-    let (_, gone) = fit(idx, all, budgets.total());
+    let (_, gone) = fit(idx, all, budgets.total(), &entries);
     removed.extend(gone.into_iter().map(|c| (c, Reason::Volume)));
 
     let mut out = Plan::default();
@@ -254,7 +310,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::super::layout::Id;
-    use super::super::store::{Blob, Manifest};
+    use super::super::store::{Blob, Manifest, Tag};
     use super::*;
 
     fn dg(n: u8) -> Digest {
@@ -319,7 +375,7 @@ mod tests {
         idx.repos.get_mut("ns/p/a").unwrap().links.insert(dg(9), 0);
         idx.blobs.insert(dg(9), blob(10));
         idx.blobs.insert(dg(8), blob(10));
-        let p = plan(&idx, &BIG, 100, 50);
+        let p = plan(&idx, &BIG, 100, 50, 0);
         assert!(p.evict.is_empty());
         assert_eq!(p.unlink, vec![("ns/p/a".to_owned(), dg(9))]);
         let mut want = vec![dg(8), dg(9)];
@@ -340,7 +396,7 @@ mod tests {
             pool: 45,
             total: u64::MAX,
         };
-        let p = plan(&idx, &b, 100, 0);
+        let p = plan(&idx, &b, 100, 0, 0);
         assert_eq!(
             evicted(&p),
             vec![
@@ -362,7 +418,7 @@ mod tests {
             pool: 40,
             total: u64::MAX,
         };
-        assert!(plan(&idx, &b, 100, 0).evict.is_empty());
+        assert!(plan(&idx, &b, 100, 0, 0).evict.is_empty());
     }
 
     #[test]
@@ -376,7 +432,7 @@ mod tests {
             total: 20,
         };
         assert_eq!(
-            evicted(&plan(&idx, &b, 100, 0)),
+            evicted(&plan(&idx, &b, 100, 0, 0)),
             vec![("ns/q/a".into(), 2, Reason::Volume)]
         );
     }
@@ -390,7 +446,7 @@ mod tests {
             pool: 30,
             total: u64::MAX,
         };
-        let p = plan(&idx, &b, 100, 0);
+        let p = plan(&idx, &b, 100, 0, 0);
         assert!(p.evict.is_empty(), "{:?}", p.evict);
         assert!(p.delete.is_empty());
     }
@@ -415,7 +471,7 @@ mod tests {
             let repo = idx.repos.get_mut("ns/p/a").unwrap();
             repo.links.insert(dg(1), 50);
             repo.links.insert(dg(2), 90);
-            let p = plan(&idx, &budgets, 100, 60);
+            let p = plan(&idx, &budgets, 100, 60, 0);
             let reason = if budgets.pool == 15 {
                 Reason::Pool
             } else {
@@ -436,7 +492,7 @@ mod tests {
             pool: 15,
             total: u64::MAX,
         };
-        let p = plan(&idx, &b, 100, 60);
+        let p = plan(&idx, &b, 100, 60, 0);
         assert_eq!(evicted(&p), vec![("ns/p/a".into(), 1, Reason::Pool)]);
         // The evicted manifest's own link is old; the fresh blob survives.
         assert_eq!(p.delete, vec![dg(1)]);
@@ -481,7 +537,7 @@ mod tests {
             put(&mut idx, "ns/p/a", 1, 99, &[], 10);
             idx.repos.get_mut("ns/p/a").unwrap().links.insert(dg(1), 99);
             let j = junk(&mut idx, "ns/p/x", 100, &[90, 91, 92, 93, 94]);
-            let p = plan(&idx, &budgets, 100, 60);
+            let p = plan(&idx, &budgets, 100, 60, 0);
             assert!(p.evict.is_empty(), "{:?}", p.evict);
             assert_eq!(kept_bytes(&idx, &p), 30);
             // The two newest links stay, the older ones go.
@@ -490,6 +546,41 @@ mod tests {
                 assert_eq!(p.unlink.contains(&("ns/p/x".into(), d.clone())), gone);
             }
         }
+    }
+
+    /// Each link, manifest, reference and tag costs the entry cost on top of
+    /// the blob bytes, and a link shared by two manifests is counted once.
+    #[test]
+    fn entries_count_against_the_budget() {
+        let mut idx = Index::default();
+        // 10 bytes each. Manifest 1: links 1 and 11, itself and 1 ref: 4 entries.
+        put(&mut idx, "ns/p/a", 1, 30, &[11], 10);
+        // Manifest 2 shares link 11: link 2, itself, 1 ref, 3 tags: 6 entries.
+        put(&mut idx, "ns/p/a", 2, 20, &[11], 10);
+        let repo = idx.repos.get_mut("ns/p/a").unwrap();
+        for t in ["a", "b", "c"] {
+            let tag = Tag {
+                digest: dg(2),
+                id: id(),
+            };
+            repo.tags.insert(t.into(), tag);
+        }
+        let cost = |pool| {
+            let b = FixedBudgets {
+                pool,
+                total: u64::MAX,
+            };
+            evicted(&plan(&idx, &b, 100, 0, 1))
+        };
+        // 20 + 4 for manifest 1, then 10 + 6 for manifest 2.
+        assert!(cost(40).is_empty());
+        assert_eq!(cost(39), vec![("ns/p/a".into(), 2, Reason::Pool)]);
+        // Without the entry cost both fit in 30.
+        let b = FixedBudgets {
+            pool: 30,
+            total: u64::MAX,
+        };
+        assert!(plan(&idx, &b, 100, 0, 0).evict.is_empty());
     }
 
     /// One manifest larger than the budget is evicted alone; older ones that
@@ -515,7 +606,7 @@ mod tests {
             } else {
                 Reason::Volume
             };
-            let p = plan(&idx, &budgets, 100, 0);
+            let p = plan(&idx, &budgets, 100, 0, 0);
             assert_eq!(evicted(&p), vec![("ns/p/a".into(), 1, reason)]);
             assert_eq!(kept_bytes(&idx, &p), 20);
         }
