@@ -1,12 +1,5 @@
 # Documentation
 
-<!-- BRIEF
-Reader: contributors editing the docs.
-Covers: how the book is built (cargo xtask docs), previewing locally, the page tree, generated pages, style rules,
-the versioned site. The build and deploy sections below are complete; the style section is a start for the
-prose writers to extend.
--->
-
 The site is an [mdBook](https://rust-lang.github.io/mdBook/) book built by `cargo xtask docs`. Its pages
 are the Markdown files under `docs/`, so they also read well on GitHub.
 
@@ -41,8 +34,24 @@ link to that version's changelog entry.
 - `docs/book/site.js`, `site.css` and `theme/favicon.svg` are the version menu, the unreleased banner, the
   build line, wide-table scrolling and the icon.
 - `docs/404.md` is the page for a missing path. It is not in `SUMMARY.md`.
-- The changelog, the security policy and the code of conduct are the files at the repository root, pulled into
-  `project/` (the `PULLED` table in `xtask/src/docs.rs`).
+- The changelog, the contributing guide, the security policy and the code of conduct are the files at the
+  repository root, pulled into `project/` (the `PULLED` table in `xtask/src/docs.rs`). Edit the root file.
+  A pulled page has no file under `docs/`.
+
+## Page tree
+
+`SUMMARY.md` sets the order. The sections:
+
+| Section | Where | Holds |
+|---|---|---|
+| Introduction, Concepts | `docs/index.md`, `docs/concepts.md` | What the controller is and the words the docs use. |
+| Get started | `docs/get-started/` | Try it on kind, then a first build on a real cluster. |
+| Install and configure | `docs/install/` | Requirements, the chart, exposure, TLS, authentication, pools, the build cache, GitOps, upgrade and uninstall. |
+| Use from CI | `docs/ci/` | The GitHub Action, GitLab CI, other CI systems, in-cluster claims and limits. `buildkit-allocate.sh` is the recipe the pages describe. |
+| Operate | `docs/operate/` | Observability and dashboards, capacity, lifecycle and troubleshooting. |
+| Reference | `docs/reference/` | Fields, values, the API, the Action, metrics, configuration and conditions. Mostly generated. |
+| Explanation | `docs/explanation/` | Architecture, the security model and performance. |
+| Project | `docs/project/` | Contributing, development, documentation and releasing, with the pulled root files. |
 
 ## Links and includes
 
@@ -62,21 +71,41 @@ When you move or rename a page, add a redirect from its old path in `book.toml`,
 
 ## Generated pages
 
-`cargo xtask crdgen` writes the pages under `docs/reference/` and the panel tables in
-`operate/dashboards.md` from the code and files they describe (`xtask/src/refdoc/`). CI runs
-`cargo xtask crdgen --check` and fails when one is stale. Each generated page says at the top what it is
-generated from; edit that source, not the page. `reference/http-api.md` and `operate/dashboards.md` mix
-hand-written text with generated blocks between `start` and `end` markers; only the text outside the
+`cargo xtask crdgen` writes these from the code and files they describe (`xtask/src/refdoc/`):
+
+| Page | Generated from |
+|---|---|
+| `reference/buildkitpool.md`, `reference/buildkitclaim.md` | The doc comments of the CRD types in `crates/api` |
+| `reference/helm-values.md` | `values.yaml` and `values.schema.json` |
+| `reference/http-api.md` | The types in `crates/api/src/dto.rs` (the marked tables) |
+| `reference/action.md` | `action/action.yml` |
+| `reference/metrics.md` | The metric tables in `crates/server` |
+| `reference/configuration.md` | `crates/server/src/config/mod.rs` |
+| `reference/conditions-and-labels.md` | `crates/server/src/reconcile/plan.rs` |
+| `operate/dashboards.md` | `examples/grafana` (the marked tables) |
+
+CI runs `cargo xtask crdgen --check` and fails when one is stale. Each generated page says at the top what
+it is generated from. Edit that source, not the page. `reference/http-api.md` and `operate/dashboards.md`
+mix hand-written text with generated blocks between `start` and `end` markers. Only the text outside the
 markers is yours.
 
 ## Style
 
-- Plain, specific English. Say what the reader does and what happens.
-- No em dashes. mdBook's smart punctuation turns `--` and `---` in prose into dashes, so put flags and
-  commands in code.
-- Use GitHub-style admonitions (`> [!WARNING]`) for what can break a build or the sandbox. GitHub and mdBook
-  render them the same way.
+- Write plain, specific English. Say what the reader does and what happens. Use short sentences and the
+  active voice.
+- Name the thing. Write `scaling.idleTimeout` and `503 pool_exhausted`, not "the timeout" or "an error".
+  Give the default, the unit and the limit of a value.
+- No em dashes, no filler such as "note that" or "it is important to", and no marketing words. If a
+  sentence could sit unchanged in another project's docs, cut it.
+- Write headings in sentence case. Start a how-to heading with a verb.
+- Put every command, flag, path, field and value in code. mdBook's smart punctuation turns `--` and `---`
+  in prose into dashes, so a flag outside code breaks.
+- Use an admonition (`> [!WARNING]`, `> [!NOTE]`) only for what can lose data, break a build, or open the
+  sandbox. GitHub and mdBook render them the same way. Do not use one for a tip or a summary.
+- Use a table for facts a reader looks up, and prose for a reason or a sequence.
 - Mermaid diagrams go in a `mermaid` code block.
+- Check every statement against the code. A command in a page must work on the version the page documents.
+- Do not copy a value the code owns. Link to the generated reference, so the page cannot drift.
 
 ## The versioned site
 
