@@ -296,7 +296,7 @@ impl Backend for Fake {
             return ready(Write::Gone);
         };
         if c.metadata.resource_version.as_deref() != Some(rv) {
-            return ready(Write::Gone);
+            return ready(Write::Stale);
         }
         c.status = Some(status.clone());
         self.put_claim(c);
@@ -1861,4 +1861,56 @@ async fn a_release_observes_how_long_the_worker_was_held() {
     assert!((sample(&text, &format!("{prefix}_count"), reason) - 1.0).abs() < f64::EPSILON);
     let sum = sample(&text, &format!("{prefix}_sum"), reason);
     assert!((9.5..11.5).contains(&sum), "held {sum} s:\n{text}");
+}
+
+/// A bind whose status write meets a newer version of the claim (the API
+/// stamped `seen-at` between the store read and the write) is not taken for
+/// a deleted claim: the pass comes back in a second, adopts the bound pod and
+/// writes `Bound`. A queued claim's own later events start no pass, so
+/// without the retry it would stay `Pending` with its pod allocated.
+#[tokio::test]
+async fn a_bind_whose_status_write_conflicts_is_retried() {
+    let e = env();
+    let id = e.ci_claim(0, "sa:x/a");
+    e.binder.pass(&key()).await;
+    assert_eq!(phase(&e.fake.status(OWN, &id)), ClaimPhase::Pending);
+    let name = e.warm(0);
+    e.fake.w.lock().unwrap().status_out.push_back(Write::Stale);
+    let next = e.binder.pass(&key()).await;
+    assert_eq!(next, Some(Duration::from_secs(1)));
+    assert_eq!(phase(&e.fake.status(OWN, &id)), ClaimPhase::Pending);
+    assert_eq!(ann(&e.fake.pod(&name), ANN_ALLOC), Some(id.as_str()));
+    let c = e.fake.claim(OWN, &id).unwrap();
+    assert!(super::leader::claim_trigger(&ClaimEvent::Apply(Arc::new(c))).is_none());
+    e.binder.pass(&key()).await;
+    let s = e.fake.status(OWN, &id);
+    assert_eq!(phase(&s), ClaimPhase::Bound);
+    assert_eq!(s.pod.as_deref(), Some(name.as_str()));
+}
+
+/// A failure whose status write conflicts is neither counted nor remembered:
+/// the next pass fails the claim for real.
+#[tokio::test]
+async fn a_failure_whose_status_write_conflicts_is_retried() {
+    let e = env();
+    let name = "b2222222222222222222222222";
+    e.claim(
+        OWN,
+        name,
+        0,
+        json!({"owner": "sa:x/b", "publicKey": *KEY, "ttl": "3h"}),
+    );
+    e.fake.w.lock().unwrap().status_out.push_back(Write::Stale);
+    let m = crate::runtime::metrics::Metrics::new();
+    e.metrics.register(&m);
+    assert_eq!(e.binder.pass(&key()).await, Some(Duration::from_secs(1)));
+    assert_eq!(e.fake.claim(OWN, name).unwrap().status, None);
+    assert!(!m.render().contains("invalid_request"), "counted a failure");
+    e.binder.pass(&key()).await;
+    let s = e.fake.status(OWN, name);
+    assert_eq!(
+        (phase(&s), why(&s).as_str()),
+        (ClaimPhase::Failed, reason::INVALID_REQUEST)
+    );
+    assert!(m.render().contains("invalid_request"));
 }

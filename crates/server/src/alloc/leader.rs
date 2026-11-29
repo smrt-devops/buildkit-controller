@@ -564,7 +564,8 @@ async fn write_status(
     let rv = c.metadata.resource_version.as_deref().unwrap_or_default();
     match b.backend().patch_claim_status(ns, name, rv, s).await {
         Write::Done => true,
-        Write::Gone => false,
+        // Gone, or changed since it was read: the next tidy pass decides again.
+        Write::Gone | Write::Stale => false,
         w => {
             warn!(namespace = ns, claim = name, outcome = ?w, "writing claim status");
             false
