@@ -922,10 +922,28 @@ fn claim_watch(
     (claim_store, claim_tx)
 }
 
+/// A [`tolerant_watch`] of every `BuildKitPool` in `namespaces` (`[]` = all)
+/// but those of namespace `except`. The controller leaves out its own
+/// namespace: it holds the CA Secret, which a worker there could mount, so a
+/// pool there is neither served nor reconciled.
+pub fn pool_watch(
+    client: &Client,
+    namespaces: &[String],
+    except: Option<&str>,
+    store: Store<BuildKitPool>,
+    report: NamespaceReport,
+) -> BoxStream<'static, watcher::Result<watcher::Event<BuildKitPool>>> {
+    let cfg = match except {
+        Some(ns) => watcher::Config::default().fields(&format!("metadata.namespace!={ns}")),
+        None => watcher::Config::default(),
+    };
+    tolerant_watch(client.clone(), namespaces, &cfg, store, report)
+}
+
 /// The worker stores: every `BuildKitPool` and every controller-managed pod
 /// in `namespaces` (`[]` = all), with the `pool_store` and `pod_store`
 /// readiness checks, and the pod event broadcast. The Pool store leaves out
-/// the pools of namespace `except`.
+/// the pools of namespace `except` (see [`pool_watch`]).
 #[must_use]
 pub fn worker_watches_except(
     client: &Client,
@@ -938,14 +956,10 @@ pub fn worker_watches_except(
     let report = |kind| NamespaceReport::full(kind, Arc::clone(metrics), Arc::clone(readiness));
 
     let (pool_store, pool_writer) = reflector::store::<BuildKitPool>();
-    let pool_cfg = match except {
-        Some(ns) => watcher::Config::default().fields(&format!("metadata.namespace!={ns}")),
-        None => watcher::Config::default(),
-    };
-    let events = tolerant_watch(
-        client.clone(),
+    let events = pool_watch(
+        client,
         namespaces,
-        &pool_cfg,
+        except,
         pool_store.clone(),
         report("pool"),
     )

@@ -35,7 +35,8 @@ use crate::render::LABEL_POOL;
 use crate::runtime::AppContext;
 use crate::runtime::hooks::LeaderWork;
 use crate::runtime::leader::BoxFut;
-use crate::runtime::stores::{ClaimEvent, NamespaceReport, PodEvent, tolerant_watch};
+use crate::runtime::metrics::Metrics;
+use crate::runtime::stores::{ClaimEvent, NamespaceReport, PodEvent, pool_watch};
 
 /// `(namespace, name)` of a pool.
 pub type PoolKey = (String, String);
@@ -207,34 +208,13 @@ async fn run_term(
     info!("reconciler started");
     let _gauges = TermGauges(metrics.clone());
     let client: Client = ctx.client();
-    // The leader's own Pool watch. A pass reads the pool from it. A namespace
-    // that cannot be listed is left out after a while rather than holding
-    // every pool: a pool missing from the store is only forgotten, never acted on.
-    let (pools, writer) = reflector::store();
-    let pool_triggers = {
-        let ctx = ctx.clone();
-        reflector::reflector(
-            writer,
-            tolerant_watch(
-                client.clone(),
-                ctx.config().watched_namespaces(),
-                &watcher::Config::default(),
-                pools.clone(),
-                NamespaceReport::log("controller"),
-            ),
-        )
-        .filter_map(move |ev| {
-            let t = match ev {
-                Ok(ev) => pool_trigger(&ev),
-                Err(e) => {
-                    warn!(error = %e, "pool watch error");
-                    ctx.metrics().watch_error("controller");
-                    None
-                }
-            };
-            std::future::ready(t)
-        })
-    };
+    let (pools, pool_triggers) = leader_pools(
+        &client,
+        ctx.config().watched_namespaces(),
+        ctx.namespace(),
+        NamespaceReport::log("controller"),
+        Arc::clone(ctx.metrics()),
+    );
     let pod_triggers = stream::unfold(ctx.pod_events(), |mut sub| async move {
         let ev = sub.recv().await?;
         let t = match &ev {
@@ -312,6 +292,35 @@ async fn run_term(
         () = side => {}
     }
     info!("reconciler stopped: watches ended");
+}
+
+/// The leader's own Pool watch of `namespaces`, the store a pass reads the
+/// pool from, and its pass triggers. Like the shared Pool store, it leaves out
+/// the controller's namespace `own` ([`pool_watch`]).
+fn leader_pools(
+    client: &Client,
+    namespaces: &[String],
+    own: &str,
+    report: NamespaceReport,
+    metrics: Arc<Metrics>,
+) -> (
+    Store<BuildKitPool>,
+    impl Stream<Item = Trigger> + Send + 'static,
+) {
+    let (pools, writer) = reflector::store();
+    let events = pool_watch(client, namespaces, Some(own), pools.clone(), report);
+    let triggers = reflector::reflector(writer, events).filter_map(move |ev| {
+        let t = match ev {
+            Ok(ev) => pool_trigger(&ev),
+            Err(e) => {
+                warn!(error = %e, "pool watch error");
+                metrics.watch_error("controller");
+                None
+            }
+        };
+        std::future::ready(t)
+    });
+    (pools, triggers)
 }
 
 /// Every [`RESOLVE_EVERY`], resolves the `allowHosts` names of every pool in
@@ -531,7 +540,77 @@ pub(super) fn all_keys<'a>(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::Mutex;
+
+    use bytes::Bytes;
+    use hyper::{Request, Response};
+    use kube::client::Body;
+    use serde_json::json;
+
     use super::*;
+    use crate::render::fixtures;
+
+    /// A pool in the controller's namespace never reaches the leader's store,
+    /// so no pass acts on it and it gets no pods. The fake API server applies
+    /// a `metadata.namespace!=` field selector the way a real one does.
+    #[tokio::test]
+    async fn the_leader_leaves_out_pools_in_the_controller_namespace() {
+        let pool = |ns: &str| {
+            let mut p = fixtures::pool("p", json!({})).unwrap();
+            p.metadata.namespace = Some(ns.into());
+            serde_json::to_value(p).unwrap()
+        };
+        let queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&queries);
+        let svc = tower::service_fn(move |req: Request<Body>| {
+            let q = req
+                .uri()
+                .query()
+                .unwrap_or_default()
+                .replace("%21", "!")
+                .replace("%3D", "=");
+            seen.lock().unwrap().push(q.clone());
+            let body = if q.contains("watch=true") {
+                String::new()
+            } else {
+                let items: Vec<_> = ["ctl", "team"]
+                    .into_iter()
+                    .filter(|ns| !q.contains(&format!("fieldSelector=metadata.namespace!={ns}")))
+                    .map(pool)
+                    .collect();
+                json!({"apiVersion": "buildkit.smrt-devops.net/v1alpha1", "kind": "BuildKitPoolList",
+                    "metadata": {"resourceVersion": "1"}, "items": items})
+                .to_string()
+            };
+            std::future::ready(Ok::<_, std::convert::Infallible>(
+                Response::builder()
+                    .header("content-type", "application/json")
+                    .body(Body::from(Bytes::from(body)))
+                    .unwrap(),
+            ))
+        });
+        let client = Client::new(svc, "default");
+        let (pools, triggers) = leader_pools(
+            &client,
+            &[],
+            "ctl",
+            NamespaceReport::log("controller"),
+            Arc::new(Metrics::new()),
+        );
+        let mut triggers = std::pin::pin!(triggers);
+        let first = tokio::time::timeout(Duration::from_secs(10), triggers.next())
+            .await
+            .expect("the first list completes");
+        assert_eq!(first, Some(Trigger::All));
+        let keys = all_keys(&pools.state(), std::iter::empty());
+        assert_eq!(keys, [ca_key(), ("team".into(), "p".into())]);
+        assert!(
+            queries.lock().unwrap()[0].contains("fieldSelector=metadata.namespace!=ctl"),
+            "{queries:?}"
+        );
+    }
 
     #[test]
     fn status_endpoint_is_the_client_endpoint() {
