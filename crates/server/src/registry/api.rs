@@ -162,7 +162,7 @@ impl From<StoreError> for ApiError {
                 "MANIFEST_BLOB_UNKNOWN",
                 e.to_string(),
             ),
-            StoreError::UploadSpace => Self::new(
+            StoreError::UploadSpace | StoreError::Full => Self::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "TOOMANYREQUESTS",
                 e.to_string(),

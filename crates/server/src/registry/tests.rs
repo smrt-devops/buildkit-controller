@@ -136,6 +136,7 @@ fn limits(max_blob: u64) -> StoreLimits {
     StoreLimits {
         max_blob,
         max_upload_bytes: 4 * max_blob,
+        max_size: u64::MAX,
     }
 }
 
@@ -1109,6 +1110,7 @@ async fn open_uploads_are_bounded_in_bytes_per_worker_and_in_total(kind) {
     let limits = StoreLimits {
         max_blob: 8,
         max_upload_bytes: 12,
+        max_size: u64::MAX,
     };
     let reg = bed.registry_on(bed.os(), limits).await;
     let reg = &reg;
@@ -2058,6 +2060,67 @@ async fn a_pull_reaches_the_record_at_the_next_collection(kind) {
     reg.store.gc(&BIG, UPLOAD_TTL).await;
     let times = reg.store.recorded_times().await;
     assert!(times.len() == 1 && times[0] > 1, "{times:?}");
+    assert_eq!(reg.store.keys(), reg.store.listed().await);
+}
+}
+
+store_test! {
+/// Between collections the store holds at most its budget plus the upload
+/// space. A push past that is refused with 429 and leaves nothing behind,
+/// and once a collection frees room, pushes succeed again.
+#[tokio::test]
+async fn a_full_store_refuses_pushes_until_a_collection(kind) {
+    let bed = Bed::new(kind, "full");
+    let e = super::gc::ENTRY_COST;
+    // Each blob of `e` bytes is charged 2e: its bytes and its link.
+    let limits = StoreLimits {
+        max_blob: e,
+        max_upload_bytes: 4 * e,
+        max_size: 8 * e,
+    };
+    let reg = bed.registry_on(bed.os(), limits).await;
+    let reg = &reg;
+    let push = async |n: u8| {
+        let data = vec![n; usize::try_from(e).unwrap()];
+        let loc = open_upload(reg, "writer", "ns/p/app")
+            .await
+            .header("location")
+            .to_owned();
+        let d = Digest::of(&data);
+        let put = format!("{loc}?digest={d}");
+        (d, call(reg, "writer", Method::PUT, &put, &[], &data).await)
+    };
+    let mut stored = Vec::new();
+    for n in 0..6 {
+        let (d, r) = push(n).await;
+        assert_eq!(r.status, StatusCode::CREATED, "blob {n}: {:?}", r.body);
+        stored.push(d);
+    }
+    let (d, r) = push(6).await;
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, "TOOMANYREQUESTS")
+    );
+    let blob = format!("/v2/ns/p/app/blobs/{d}");
+    let r = call(reg, "writer", Method::HEAD, &blob, &[], b"").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    // A manifest is charged too.
+    let r = put_index(reg, "writer", "ns/p/app", "t", &[&stored[0]]).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{:?}", r.body);
+    assert_eq!(reg.store.keys(), reg.store.listed().await);
+    assert_eq!(reg.store.stats().bytes, 6 * e);
+
+    // The collection keeps two blobs within 4e.
+    let budgets = FixedBudgets {
+        pool: u64::MAX,
+        total: 4 * e,
+    };
+    reg.store.gc(&budgets, UPLOAD_TTL).await;
+    assert_eq!(reg.store.stats().bytes, 2 * e);
+    let (d, r) = push(6).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let r = put_index(reg, "writer", "ns/p/app", "t", &[&d]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
     assert_eq!(reg.store.keys(), reg.store.listed().await);
 }
 }
