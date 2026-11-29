@@ -142,8 +142,10 @@ pub struct Elector<A, C> {
     leading: bool,
     term: u64,
     last_renew_sent: Option<Instant>,
-    /// The Lease was deleted while another replica held it: that holder may
-    /// still lead until this instant, so creating it waits until then.
+    /// When this replica may create the absent Lease. A holder it saw may
+    /// lead until that holder's lease runs out, and one it never saw (the
+    /// Lease was already gone at its first look) for one `leaseDuration`.
+    /// After this replica's own or a released Lease it is at once.
     vacated_until: Option<Instant>,
 }
 
@@ -191,10 +193,17 @@ impl<A: LeaseApi, C: Clock> Elector<A, C> {
         let now = self.clock.now();
         if snap.is_some() {
             self.vacated_until = None;
-        } else if let Some(o) = &self.observed
-            && o.snap.holder().is_some_and(|h| h != self.identity)
-        {
-            self.vacated_until = Some(o.at + self.expiry(o));
+        } else if self.vacated_until.is_none() {
+            // A holder this replica never saw may still lead for a whole
+            // lease: its next renew recreates the Lease, or the wait ends
+            // after its lease has surely run out.
+            self.vacated_until = Some(match &self.observed {
+                Some(o) if o.snap.holder().is_some_and(|h| h != self.identity) => {
+                    o.at + self.expiry(o)
+                }
+                Some(_) => now,
+                None => now + self.t.lease_duration,
+            });
         }
         self.observed = snap.map(|snap| {
             let at = match &self.observed {

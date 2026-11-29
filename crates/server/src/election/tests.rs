@@ -196,29 +196,63 @@ fn spec(holder: Option<&str>, renewed_long_ago: bool) -> LeaseSpec {
     }
 }
 
+/// A cluster whose Lease was released: the first replica takes it at once.
+fn released() -> Fake {
+    let f = Fake::default();
+    f.seed(spec(None, false));
+    f
+}
+
+/// An absent Lease is created after one lease duration: a holder this
+/// replica never saw may still lead until then.
 #[tokio::test(start_paused = true)]
-async fn acquires_an_absent_lease() {
+async fn acquires_an_absent_lease_after_a_lease_duration() {
     let f = Fake::default();
     let a = start("a", &f);
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    secs(14).await;
+    assert!(!leads(&a), "a holder nobody saw may still lead");
+    assert_eq!(f.holder(), None);
+    secs(2).await;
     assert_eq!(*a.rx.borrow(), LeaderState::Leader { term: 1 });
     assert_eq!(f.holder().as_deref(), Some("a"));
     assert_eq!(f.transitions(), Some(0));
 }
 
+/// A replica that starts after the Lease was deleted under a live leader
+/// never saw that holder. It waits, and the leader's next renew creates the
+/// Lease again, so the two never lead at once.
+#[tokio::test(start_paused = true)]
+async fn a_replica_that_never_saw_the_holder_does_not_take_a_deleted_lease() {
+    let fa = released();
+    let fb = fa.peer();
+    let a = start("a", &fa);
+    secs(1).await;
+    assert!(leads(&a));
+    fa.delete();
+    let b = start("b", &fb);
+    for _ in 0..400 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!(leads(&a) && leads(&b)), "two leaders");
+    }
+    assert!(leads(&a), "the live leader created the Lease again");
+    assert!(!leads(&b));
+    assert_eq!(fa.holder().as_deref(), Some("a"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn renews_every_two_seconds() {
-    let f = Fake::default();
+    let f = released();
     let a = start("a", &f);
     secs(11).await;
-    let n = f.replaces.load(Ordering::SeqCst);
+    // The first replace took the released Lease.
+    let n = f.replaces.load(Ordering::SeqCst) - 1;
     assert!((5..=6).contains(&n), "renews: {n}");
     assert!(leads(&a));
 }
 
 #[tokio::test(start_paused = true)]
 async fn slow_renew_is_retried_without_fencing() {
-    let f = Fake::default();
+    let f = released();
     let a = start("a", &f);
     secs(1).await;
     f.hang_replaces.store(1, Ordering::SeqCst);
@@ -234,7 +268,7 @@ async fn slow_renew_is_retried_without_fencing() {
 
 #[tokio::test(start_paused = true)]
 async fn self_fences_when_renews_stop_landing() {
-    let f = Fake::default();
+    let f = released();
     let a = start("a", &f);
     secs(1).await;
     f.block.store(true, Ordering::SeqCst);
@@ -256,7 +290,7 @@ async fn empty_holder_is_acquired_at_once() {
 
 #[tokio::test(start_paused = true)]
 async fn release_on_shutdown_clears_the_holder() {
-    let f = Fake::default();
+    let f = released();
     let a = start("a", &f);
     secs(3).await;
     assert!(leads(&a));
@@ -300,7 +334,7 @@ async fn a_live_holder_resets_observed_at() {
 
 #[tokio::test(start_paused = true)]
 async fn two_contenders_never_both_lead_and_failover_is_bounded() {
-    let fa = Fake::default();
+    let fa = released();
     let fb = fa.peer();
     let a = start("a", &fa);
     let b = start("b", &fb);
@@ -355,7 +389,7 @@ async fn resource_versions_going_backwards_do_not_stall_or_spin() {
 
 #[tokio::test(start_paused = true)]
 async fn renew_conflict_near_the_deadline_cannot_extend_leadership() {
-    let f = Fake::default();
+    let f = released();
     let a = start("a", &f);
     secs(1).await;
     assert!(leads(&a));
@@ -387,7 +421,7 @@ async fn expiry_honours_a_longer_holder_lease_duration() {
 
 #[tokio::test(start_paused = true)]
 async fn a_lease_deleted_while_leading_is_created_again() {
-    let f = Fake::default();
+    let f = released();
     let a = start("a", &f);
     secs(1).await;
     assert_eq!(*a.rx.borrow(), LeaderState::Leader { term: 1 });
@@ -406,7 +440,7 @@ async fn a_lease_deleted_while_leading_is_created_again() {
 
 #[tokio::test(start_paused = true)]
 async fn a_follower_that_last_held_a_deleted_lease_creates_it() {
-    let f = Fake::default();
+    let f = released();
     let a = start("a", &f);
     secs(1).await;
     assert!(leads(&a));
@@ -424,7 +458,7 @@ async fn a_follower_that_last_held_a_deleted_lease_creates_it() {
 
 #[tokio::test(start_paused = true)]
 async fn release_after_a_lost_renew_response_still_clears_the_holder() {
-    let f = Fake::default();
+    let f = released();
     let a = start("a", &f);
     secs(1).await;
     assert!(leads(&a));
@@ -441,7 +475,7 @@ async fn release_after_a_lost_renew_response_still_clears_the_holder() {
 /// at once.
 #[tokio::test(start_paused = true)]
 async fn a_lease_deleted_under_a_live_holder_is_not_taken_at_once() {
-    let fa = Fake::default();
+    let fa = released();
     let fb = fa.peer();
     let a = start("a", &fa);
     secs(1).await;
