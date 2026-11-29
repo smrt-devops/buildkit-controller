@@ -654,8 +654,25 @@ fn the_cache_registry_entry_uses_the_worker_client_leaf_and_the_internal_ca() {
         d["registry"]["docker.io"]["mirrors"][0].as_str(),
         Some("mirror.internal")
     );
-    let d = cached_config("[registry.\"bk-registry.bk.svc:5000\"]\ninsecure = true\n");
-    assert_eq!(d["registry"][HOST]["insecure"].as_bool(), Some(true));
+    // Nothing the pool set for the cache host survives: not `http`, not
+    // `insecure`, not `mirrors`, not a sub-table, not a non-table value.
+    for cfg in [
+        "[registry.\"bk-registry.bk.svc:5000\"]\nhttp = true\ninsecure = true\nmirrors = [\"m\"]\n",
+        "[registry.\"bk-registry.bk.svc:5000\".extra]\nx = 1\n",
+        "registry.\"bk-registry.bk.svc:5000\".http = true\n",
+        "registry = { \"bk-registry.bk.svc:5000\" = { http = true } }\n",
+        "registry.\"bk-registry.bk.svc:5000\" = 1\n",
+    ] {
+        let d = cached_config(cfg);
+        let keys: Vec<_> = d["registry"][HOST]
+            .as_table_like()
+            .unwrap_or_else(|| panic!("{cfg:?}: no entry"))
+            .iter()
+            .map(|(k, _)| k.to_owned())
+            .collect();
+        assert_eq!(keys, ["ca", "keypair"], "{cfg:?}");
+        assert_eq!(entry(&d), ours, "{cfg}");
+    }
 }
 
 #[test]
