@@ -163,17 +163,19 @@ jobs:
         name: Create multi-arch index under a pending tag
         working-directory: digests
         env:
-          SHA: ${{ github.sha }}
+          # The run id keeps two runs on one commit (an rc tag and the release tag) from
+          # writing and reading the same tag, which would cross their digests.
+          PENDING: pending-${{ github.sha }}-${{ github.run_id }}
         run: |
           set -euo pipefail
           # shellcheck disable=SC2046
-          docker buildx imagetools create -t "${IMAGE}:pending-${SHA}" \
+          docker buildx imagetools create -t "${IMAGE}:${PENDING}" \
             $(printf "${IMAGE}@sha256:%s " *)
-          digest="$(docker buildx imagetools inspect "${IMAGE}:pending-${SHA}" --format '{{json .Manifest}}' | jq -r .digest)"
+          digest="$(docker buildx imagetools inspect "${IMAGE}:${PENDING}" --format '{{json .Manifest}}' | jq -r .digest)"
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
           # A node runs a per-platform manifest, so those are what get scanned and attested.
           for arch in amd64 arm64; do
-            d="$(docker buildx imagetools inspect "${IMAGE}:pending-${SHA}" --format '{{json .Manifest}}' |
+            d="$(docker buildx imagetools inspect "${IMAGE}:${PENDING}" --format '{{json .Manifest}}' |
               jq -r --arg a "$arch" '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a) | .digest')"
             case "$d" in sha256:????????????????????????????????????????????????????????????????) ;; *) echo "::error::no linux/$arch digest in the index"; exit 1 ;; esac
             echo "digest-${arch}=${d}" >> "$GITHUB_OUTPUT"
