@@ -41,6 +41,7 @@ const MERMAID_VERSION: &str = "0.17.1";
 /// Book pages whose source is a file outside `docs/`: (book path, repository path).
 pub(crate) const PULLED: &[(&str, &str)] = &[
     ("project/changelog.md", "CHANGELOG.md"),
+    ("project/contributing.md", "CONTRIBUTING.md"),
     ("project/security.md", "SECURITY.md"),
     ("project/code-of-conduct.md", "CODE_OF_CONDUCT.md"),
 ];
