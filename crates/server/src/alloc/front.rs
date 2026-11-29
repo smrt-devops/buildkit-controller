@@ -574,6 +574,7 @@ impl Front {
             AllocError::InvalidRequest("publicKey must be a PEM SPKI ECDSA P-256 key".into())
         })?;
         let id = key_alloc_id(&key).ok_or(AllocError::Internal)?;
+        self.room_for(who, req, id.as_str())?;
         let mut c = BuildKitClaim::new(
             id.as_str(),
             BuildKitClaimSpec {
@@ -607,6 +608,27 @@ impl Front {
         }
         c.metadata.annotations = Some(annotations);
         Ok(c)
+    }
+
+    /// Refuse a new claim, with the retryable 503 `pool_exhausted`, when its
+    /// caller already holds or waits for [`claims::MAX_OPEN_PER_OWNER`] claims
+    /// of the pool. The claim `id` itself, made by an earlier try with the same
+    /// key, never counts, so a retry is answered as before.
+    fn room_for(
+        &self,
+        who: &Identity,
+        req: &CreateAllocationRequest,
+        id: &str,
+    ) -> Result<(), AllocError> {
+        let key = (req.namespace.clone(), req.pool.clone());
+        let all = self.claims.state();
+        let cap = claims::MAX_OPEN_PER_OWNER;
+        if claims::open_of(&all, &self.namespace, &who.owner(), &key, id) >= cap {
+            return Err(AllocError::PoolExhausted(format!(
+                "the caller already holds or waits for {cap} allocations of this pool, the most it may"
+            )));
+        }
+        Ok(())
     }
 
     fn lookup(

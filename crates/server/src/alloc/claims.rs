@@ -310,6 +310,33 @@ pub(super) fn owner_hold_limit(pool: &BuildKitPool) -> usize {
     (usize::try_from(pool.spec.scaling.max).unwrap_or(0) / 2).max(1)
 }
 
+/// Claims one owner may hold or wait for in one pool at once, as [`open_of`]
+/// counts them; the front refuses a new claim at this count. It is fixed at
+/// 256, GitHub Actions' limit on the jobs of one matrix, and all jobs of a run
+/// share an owner, so a real CI matrix never reaches it however small the
+/// pool. It only bounds how many claims one caller can pile into the store.
+pub const MAX_OPEN_PER_OWNER: usize = 256;
+
+/// Claims of the controller's namespace `own` that `owner` holds or waits
+/// for in pool `key` (not terminal, not being deleted), other than the claim
+/// named `except`.
+#[must_use]
+pub fn open_of(
+    claims: &[Arc<BuildKitClaim>],
+    own: &str,
+    owner: &str,
+    key: &PoolKey,
+    except: &str,
+) -> usize {
+    claims
+        .iter()
+        .filter(|c| c.metadata.namespace.as_deref() == Some(own))
+        .filter(|c| c.metadata.deletion_timestamp.is_none() && !phase(c).is_terminal())
+        .filter(|c| c.spec.owner.as_deref() == Some(owner))
+        .filter(|c| c.metadata.name.as_deref() != Some(except) && pool_key(c) == *key)
+        .count()
+}
+
 /// When a waiting claim's queue timeout ends, given its timeout in seconds.
 #[must_use]
 pub fn queue_deadline(c: &BuildKitClaim, timeout_secs: u64) -> Option<OffsetDateTime> {

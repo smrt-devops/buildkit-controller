@@ -1709,8 +1709,9 @@ async fn a_same_named_claim_elsewhere_does_not_end_a_wait() {
     assert!(matches!(r, Outcome::Bound(_)), "{r:?}");
 }
 
-/// The front refuses no claim for its owner's count: a CI matrix wider than
-/// the pool (4 here) queues instead of failing.
+/// Below [`claims::MAX_OPEN_PER_OWNER`] the front refuses no claim for its
+/// owner's count: a CI matrix wider than the pool (4 here) queues instead of
+/// failing.
 #[tokio::test(start_paused = true)]
 async fn one_owner_may_queue_more_claims_than_the_pool_holds() {
     let e = env();
@@ -1720,6 +1721,42 @@ async fn one_owner_may_queue_more_claims_than_the_pool_holds() {
         assert!(matches!(r, Ok(Outcome::Pending(_))), "{r:?}");
     }
     assert_eq!(claim_names(&e).len(), 6);
+}
+
+/// One owner's open claims of a pool stop at [`claims::MAX_OPEN_PER_OWNER`]:
+/// the next POST is the retryable `pool_exhausted`. A retry of a claim it
+/// already has, another owner, and a claim that has ended do not count.
+#[tokio::test(start_paused = true)]
+async fn one_owner_stops_at_the_open_claim_cap() {
+    let e = env();
+    let alice = sa("alice");
+    let owner = alice.owner();
+    let mut seeded: Vec<String> = (0..claims::MAX_OPEN_PER_OWNER - 1)
+        .map(|_| e.ci_claim(0, &owner))
+        .collect();
+    let last = fresh_key();
+    let r = e.front.allocate(&alice, &post_req(&last)).await;
+    assert!(matches!(r, Ok(Outcome::Pending(_))), "{r:?}");
+    let r = e.front.allocate(&alice, &post_req(&fresh_key())).await;
+    assert!(matches!(r, Err(AllocError::PoolExhausted(_))), "{r:?}");
+    let r = e.front.allocate(&alice, &post_req(&last)).await;
+    assert!(matches!(r, Ok(Outcome::Pending(_))), "retry: {r:?}");
+    let r = e.front.allocate(&sa("bob"), &post_req(&fresh_key())).await;
+    assert!(matches!(r, Ok(Outcome::Pending(_))), "bob: {r:?}");
+    let ended = seeded.pop().unwrap();
+    let mut done = e.fake.claim(OWN, &ended).unwrap();
+    done.status = Some(claims::unbound_status(
+        &done,
+        ClaimPhase::Failed,
+        reason::QUEUE_TIMEOUT,
+        "",
+    ));
+    e.fake.put_claim(done);
+    let r = e.front.allocate(&alice, &post_req(&fresh_key())).await;
+    assert!(
+        matches!(r, Ok(Outcome::Pending(_))),
+        "after one ended: {r:?}"
+    );
 }
 
 /// With nobody else waiting, one owner may fill the whole pool.
