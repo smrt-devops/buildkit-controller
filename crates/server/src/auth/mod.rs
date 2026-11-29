@@ -87,11 +87,19 @@ impl Identity {
     }
 }
 
-/// Claims that tie a CI token to one run of one workflow (GitHub Actions sets
-/// all three). The `sub` of a GitHub token is shared by every run of a
-/// repository and ref, and by every `pull_request` run, so an owner built from
-/// `iss#sub` alone would let one run release another's allocation.
-pub const RUN_CLAIMS: [&str; 3] = ["run_id", "run_attempt", "job_workflow_ref"];
+/// Claims that tie a CI token to one run of one workflow. The `sub` of a
+/// GitHub token is shared by every run of a repository and ref, and by every
+/// `pull_request` run, so an owner built from `iss#sub` alone would let one
+/// run release another's allocation. GitHub Actions sets the first three.
+///
+/// GitLab CI's `sub` (`project_path:<group>/<project>:ref_type:<type>:ref:<ref>`)
+/// is shared the same way, by every pipeline of a project and ref. Its ID
+/// tokens carry `pipeline_id` and `job_id`; `pipeline_id` is the counterpart
+/// of `run_id`, so one GitLab owner is one pipeline, as one GitHub owner is
+/// one run. `job_id` is left out: it would set each job of a pipeline apart,
+/// which GitHub owners do not do either. GitHub sends neither claim, so its
+/// owners are unchanged.
+pub const RUN_CLAIMS: [&str; 4] = ["run_id", "run_attempt", "job_workflow_ref", "pipeline_id"];
 
 /// The OIDC owner string: `oidc:<iss>#<sub>`, then each present [`RUN_CLAIMS`]
 /// claim as `#<name>=<value>` in the order of [`RUN_CLAIMS`]. The issuer, `sub`

@@ -1453,6 +1453,34 @@ fn github_owner_is_bound_to_the_run() {
     assert_eq!(a, oidc(GH_SUB, gh_run("42", "1")).owner());
 }
 
+/// A GitLab owner is one pipeline: its `sub` is shared by every pipeline of
+/// the project and ref, so jobs of another pipeline cannot release it.
+#[test]
+fn gitlab_owner_is_bound_to_the_pipeline() {
+    let gl = "https://gitlab.example.com";
+    let sub = "project_path:group/app:ref_type:branch:ref:main";
+    let owner = |pipeline: &str, job: &str| {
+        let claims = json!({"sub": sub, "pipeline_id": pipeline, "job_id": job,
+                            "pipeline_source": "push", "project_path": "group/app"});
+        let Value::Object(claims) = claims else {
+            panic!("object")
+        };
+        Identity::Oidc {
+            issuer: gl.into(),
+            subject: sub.into(),
+            claims,
+        }
+        .owner()
+    };
+    assert_eq!(
+        owner("1001", "5"),
+        format!("oidc:{gl}#{sub}#pipeline_id=1001")
+    );
+    assert_ne!(owner("1001", "5"), owner("1002", "5"));
+    // Every job of the pipeline is the same owner, as every job of a GitHub run is.
+    assert_eq!(owner("1001", "5"), owner("1001", "6"));
+}
+
 #[test]
 fn owner_without_run_claims_is_iss_and_sub() {
     let plain = format!("oidc:{GH}#{GH_SUB}");
