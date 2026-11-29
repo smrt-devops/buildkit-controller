@@ -363,45 +363,52 @@ async fn abort_part(mut part: Box<dyn MultipartUpload>) {
     }
 }
 
-/// Digests a manifest references: `config`, and the `layers`, `manifests`
-/// and `blobs` entries.
+impl<'de> serde::Deserialize<'de> for Digest {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = <String as serde::Deserialize>::deserialize(d)?;
+        s.parse()
+            .map_err(|()| serde::de::Error::custom(format!("unsupported digest {s}")))
+    }
+}
+
+/// The fields of a manifest body the store reads. The parser skips every
+/// other field without keeping it, so a body of many annotations costs no
+/// more memory than its references.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestBody {
+    media_type: Option<String>,
+    config: Option<Descriptor>,
+    #[serde(default)]
+    layers: Vec<Descriptor>,
+    #[serde(default)]
+    manifests: Vec<Descriptor>,
+    #[serde(default)]
+    blobs: Vec<Descriptor>,
+}
+
+#[derive(serde::Deserialize)]
+struct Descriptor {
+    digest: Digest,
+}
+
+/// The `mediaType` of a manifest and the digests it references: `config`,
+/// and the `layers`, `manifests` and `blobs` entries.
 pub(super) fn manifest_refs(body: &[u8]) -> Result<(Option<String>, Vec<Digest>), StoreError> {
-    let bad = |m: &str| StoreError::ManifestInvalid(m.to_owned());
-    let v: serde_json::Value =
+    let m: ManifestBody =
         serde_json::from_slice(body).map_err(|e| StoreError::ManifestInvalid(e.to_string()))?;
-    let obj = v.as_object().ok_or_else(|| bad("not a JSON object"))?;
-    let mut refs = Vec::new();
-    let mut add = |d: &serde_json::Value| -> Result<(), StoreError> {
-        let s = d
-            .get("digest")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| bad("descriptor without a digest"))?;
-        refs.push(
-            s.parse()
-                .map_err(|()| StoreError::ManifestInvalid(format!("unsupported digest {s}")))?,
-        );
-        Ok(())
-    };
-    if let Some(c) = obj.get("config") {
-        add(c)?;
-    }
-    for key in ["layers", "manifests", "blobs"] {
-        if let Some(list) = obj.get(key) {
-            for d in list
-                .as_array()
-                .ok_or_else(|| bad("descriptor list is not an array"))?
-            {
-                add(d)?;
-            }
-        }
-    }
+    let mut refs: Vec<Digest> = m
+        .config
+        .into_iter()
+        .chain(m.layers)
+        .chain(m.manifests)
+        .chain(m.blobs)
+        .map(|d| d.digest)
+        .collect();
     refs.sort();
     refs.dedup();
-    let media = obj
-        .get("mediaType")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    Ok((media, refs))
+    refs.shrink_to_fit();
+    Ok((m.media_type, refs))
 }
 
 /// Whether `m` is `type/subtype` in visible ASCII. Each pull sends it back
@@ -1096,15 +1103,15 @@ impl Store {
         fallback: Option<&str>,
         reference: &Reference,
         media_type: Option<&str>,
-        body: &[u8],
+        body: Bytes,
     ) -> Result<Digest, StoreError> {
-        let d = Digest::of(body);
+        let d = Digest::of(&body);
         if let Reference::Digest(want) = reference
             && *want != d
         {
             return Err(StoreError::DigestMismatch(want.clone()));
         }
-        let (field, refs) = manifest_refs(body)?;
+        let (field, refs) = manifest_refs(&body)?;
         let media_type = media_type
             .map(str::to_owned)
             .or(field)
@@ -1154,9 +1161,7 @@ impl Store {
             .collect();
         // The data first, so a marker never names a missing object.
         let written = async {
-            self.os
-                .put(&data, PutPayload::from(Bytes::copy_from_slice(body)))
-                .await?;
+            self.os.put(&data, PutPayload::from(body.clone())).await?;
             futures::future::try_join_all(
                 rest.into_iter()
                     .map(|(k, b)| async move { self.os.put(&k, PutPayload::from(b)).await }),
@@ -1524,7 +1529,7 @@ mod tests {
         let body = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#;
         let tag = Reference::Tag("t".into());
         let d = store
-            .put_manifest("ns/p/app", None, &tag, None, body)
+            .put_manifest("ns/p/app", None, &tag, None, Bytes::from_static(body))
             .await
             .unwrap();
         store.set_last_used(1);
@@ -1567,6 +1572,90 @@ mod tests {
             assert!(
                 Manifest::parse_record(bad, m.record.clone()).is_none(),
                 "{bad:?}"
+            );
+        }
+    }
+
+    /// Every manifest shape a cache push sends parses to its media type and
+    /// references, whatever else it holds; a malformed one is refused.
+    #[test]
+    fn manifest_bodies_parse_to_their_references() {
+        let (a, b, c) = (Digest::of(b"a"), Digest::of(b"b"), Digest::of(b"c"));
+        let mut abc = vec![a.clone(), b.clone(), c.clone()];
+        abc.sort();
+        let image = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.buildkit.cacheconfig.v0", "digest": a.to_string(), "size": 1},
+            "layers": [
+                {"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": b.to_string(), "size": 1,
+                 "annotations": {"buildkit/createdat": "x", "containerd.io/uncompressed": c.to_string()}},
+                {"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": c.to_string(), "size": 1},
+                {"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": b.to_string(), "size": 1},
+            ],
+            "annotations": {"k": "v"},
+            "subject": {"mediaType": "x/y", "digest": "sha512:00", "size": 1},
+        });
+        let index = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": a.to_string(), "size": 1,
+                           "platform": {"architecture": "amd64", "os": "linux"}}],
+        });
+        let docker = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+            "config": {"digest": a.to_string()},
+            "layers": [{"digest": b.to_string()}, {"digest": c.to_string()}],
+        });
+        let artifact = serde_json::json!({
+            "mediaType": "application/vnd.oci.artifact.manifest.v1+json",
+            "blobs": [{"digest": c.to_string()}],
+        });
+        let empty = serde_json::json!({"schemaVersion": 2, "manifests": []});
+        let cases = [
+            (
+                image,
+                Some("application/vnd.oci.image.manifest.v1+json"),
+                abc.clone(),
+            ),
+            (
+                index,
+                Some("application/vnd.oci.image.index.v1+json"),
+                vec![a.clone()],
+            ),
+            (
+                docker,
+                Some("application/vnd.docker.distribution.manifest.v2+json"),
+                abc,
+            ),
+            (
+                artifact,
+                Some("application/vnd.oci.artifact.manifest.v1+json"),
+                vec![c],
+            ),
+            (empty, None, vec![]),
+        ];
+        for (body, media, refs) in cases {
+            let got = manifest_refs(&serde_json::to_vec(&body).unwrap()).unwrap();
+            assert_eq!((got.0.as_deref(), got.1), (media, refs), "{body}");
+        }
+        let a = a.to_string();
+        for bad in [
+            "[]".to_owned(),
+            "not json".to_owned(),
+            r#"{"layers":[{"size":1}]}"#.to_owned(),
+            r#"{"layers":{"digest":"x"}}"#.to_owned(),
+            r#"{"config":{"digest":"sha512:00"}}"#.to_owned(),
+            format!(r#"{{"manifests":[{{"digest":"{}"}}]}}"#, a.to_uppercase()),
+            r#"{"mediaType":1}"#.to_owned(),
+        ] {
+            assert!(
+                matches!(
+                    manifest_refs(bad.as_bytes()),
+                    Err(StoreError::ManifestInvalid(_))
+                ),
+                "{bad}"
             );
         }
     }
