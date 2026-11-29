@@ -1255,6 +1255,85 @@ async fn forged_flood_from_one_address_cannot_starve_others() {
     assert_eq!(auth.reviewer.legit_calls.load(Ordering::SeqCst), 2);
 }
 
+/// Forged reviews fail fast, so the in-flight cap alone let one address spend
+/// the whole global rate and starve every uncached caller. Each address now
+/// gets a tenth of it.
+#[tokio::test(start_paused = true)]
+async fn fast_forged_reviews_from_one_address_cannot_spend_the_global_rate() {
+    let auth = sa_auth(FakeReviewer::replying(
+        false,
+        &[AUD],
+        "system:serviceaccount:evil:x",
+    ));
+    let attacker = Some("203.0.113.9".parse().unwrap());
+    let mut busy = 0;
+    for i in 0..60 {
+        let e = auth
+            .authenticate_from(&sub_token("evil:x", i), attacker)
+            .await
+            .unwrap_err();
+        busy += usize::from(e.status() == 503);
+    }
+    assert_eq!(auth.reviewer.calls.load(Ordering::SeqCst), 5);
+    assert_eq!(busy, 55);
+    // The rest of the global rate still serves other addresses.
+    for i in 0..9_u8 {
+        let ip: std::net::IpAddr = format!("198.51.100.{i}").parse().unwrap();
+        for j in 0..5 {
+            let r = auth
+                .authenticate_from(&sub_token("ci:b", 100 + 10 * usize::from(i) + j), Some(ip))
+                .await;
+            assert_eq!(r.unwrap_err().status(), 401, "address {i} review {j}");
+        }
+    }
+    assert_eq!(auth.reviewer.calls.load(Ordering::SeqCst), 50);
+    // The address's share refills at five a second.
+    tokio::time::advance(Duration::from_millis(300)).await;
+    let refilled = auth
+        .authenticate_from(&sub_token("evil:x", 500), attacker)
+        .await
+        .unwrap_err();
+    assert_eq!(refilled.status(), 401);
+    let e = auth
+        .authenticate_from(&sub_token("evil:x", 501), attacker)
+        .await
+        .unwrap_err();
+    assert_eq!(e.status(), 503);
+}
+
+/// The reviewer's probe: after 60 fast-failing forged tokens from one address,
+/// a legitimate service account from another address is still reviewed.
+#[tokio::test(start_paused = true)]
+async fn one_address_cannot_starve_service_account_auth() {
+    let cfg = AuthConfig {
+        oidc: vec![],
+        service_account_audiences: Some(vec![AUD.into()]),
+    };
+    let http = https_client(rustls::RootCertStore::empty()).unwrap();
+    let auth = Authenticator::new(cfg, http, Sorting::default()).unwrap();
+    let attacker = Some("203.0.113.9".parse().unwrap());
+    for i in 0..60 {
+        let _ = auth.authenticate_from(&forged(i), attacker).await;
+    }
+    let ci = Some("198.51.100.4".parse().unwrap());
+    let id = auth.authenticate_from(&legit(0), ci).await.unwrap();
+    assert_eq!(id.owner(), "sa:ci/builder");
+}
+
+/// `maxReviewsPerIp: 0` turns off the per-address rate with the in-flight
+/// cap, for deployments where every caller arrives from one address.
+#[tokio::test(start_paused = true)]
+async fn no_per_ip_cap_means_no_per_ip_rate() {
+    let auth = sa_auth(sa_ok()).with_max_reviews_per_ip(0);
+    let ip = Some("10.0.0.1".parse().unwrap());
+    for i in 0..50 {
+        auth.authenticate_from(&sub_token("ci:builder", i), ip)
+            .await
+            .unwrap();
+    }
+    assert_eq!(auth.reviewer.calls.load(Ordering::SeqCst), 50);
+}
+
 // ---------- per-address review cap ----------
 
 fn sub_token(sub: &str, jti: usize) -> String {

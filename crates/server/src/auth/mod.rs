@@ -260,6 +260,8 @@ pub struct Authenticator<R> {
     review_slots: token_review::ReviewSlots,
     /// Bounds `TokenReview` calls in flight per client address.
     review_peers: crate::edge::PerPeer,
+    /// Bounds `TokenReview` calls per second per client address; off with the in-flight cap.
+    review_peer_rates: Option<token_review::PeerRates>,
 }
 
 impl<R: TokenReviewer> Authenticator<R> {
@@ -317,6 +319,7 @@ impl<R: TokenReviewer> Authenticator<R> {
             reviews: token_review::ReviewCache::default(),
             review_slots: token_review::ReviewSlots::new(DEFAULT_MAX_CONCURRENT_REVIEWS),
             review_peers: crate::edge::PerPeer::new(DEFAULT_MAX_REVIEWS_PER_IP),
+            review_peer_rates: Some(token_review::PeerRates::new()),
         })
     }
 
@@ -328,10 +331,12 @@ impl<R: TokenReviewer> Authenticator<R> {
     }
 
     /// Allows at most `n` `TokenReview` calls in flight for one client address
-    /// (an IPv6 address counts as its /56; 0: no cap), so one source cannot hold every review slot.
+    /// (an IPv6 address counts as its /56), so one source cannot hold every review
+    /// slot, and a fixed share of the review rate. 0 removes both per-address caps.
     #[must_use]
     pub fn with_max_reviews_per_ip(mut self, n: usize) -> Self {
         self.review_peers = crate::edge::PerPeer::new(n);
+        self.review_peer_rates = (n > 0).then(token_review::PeerRates::new);
         self
     }
 
@@ -381,15 +386,19 @@ impl<R: TokenReviewer> Authenticator<R> {
         if let Some(hit) = self.reviews.get(&key, now) {
             return hit;
         }
-        let _peer_slot = match peer {
-            Some(ip) => match self.review_peers.try_take(token_review::review_peer(ip)) {
-                Some(s) => Some(s),
-                None => {
-                    return Err(AuthError::Upstream(
-                        "tokenreview busy for this address".into(),
-                    ));
+        let _peer_slot = match peer.map(token_review::review_peer) {
+            Some(group) => {
+                let busy = || AuthError::Upstream("tokenreview busy for this address".into());
+                let slot = self.review_peers.try_take(group).ok_or_else(busy)?;
+                if self
+                    .review_peer_rates
+                    .as_ref()
+                    .is_some_and(|r| !r.take(group, now))
+                {
+                    return Err(busy());
                 }
-            },
+                Some(slot)
+            }
             None => None,
         };
         let Some(_slot) = self.review_slots.acquire(now) else {
