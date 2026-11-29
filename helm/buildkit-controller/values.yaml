@@ -265,23 +265,24 @@ pools: []
 # uncached. false: no registry, and allocations carry no cache flags.
 cache:
   enabled: true
-  # maxSize: all caches together. Garbage collection (every gcInterval) evicts the oldest
-  # manifests above it, so stored bytes can pass it between collections.
+  # maxSize: all caches together. Garbage collection (at start-up and every gcInterval) evicts
+  # the oldest manifests above it. Between collections a push that would take stored and
+  # uploading bytes past maxSize plus maxUploadSize gets 429 until the next collection.
   maxSize: 40Gi
   poolMaxSize: 10Gi      # a pool without spec.workers.cache.maxSize
   maxBlobSize: 5Gi       # larger layers are refused
   maxUploadSize: 10Gi    # uploads in progress, together
   gcInterval: 10m
-  # Needs room for maxSize plus maxUploadSize, and some headroom: nothing refuses a push at
-  # maxSize, only the next collection evicts. "" storageClass = the cluster default.
+  # Needs room for maxSize plus maxUploadSize, and some headroom. "" storageClass = the
+  # cluster default.
   persistence:
     size: 60Gi
     storageClass: ""
   # An object store instead of the volume. "" keeps the volume. With a URL (s3://bucket/prefix,
   # gs://bucket/prefix, az://container/prefix) the StatefulSet has no volume and persistence is
   # ignored. Credentials come from the platform or from a Secret. IRSA uses the annotation in
-  # cache.serviceAccount.annotations (the registry ServiceAccount); Pod Identity uses an association and no annotation; Azure
-  # workload identity also needs cache.podLabels.
+  # cache.serviceAccount.annotations (the registry ServiceAccount); Pod Identity uses an
+  # association and no annotation; Azure workload identity also needs cache.podLabels.
   store:
     url: ""
     # Provider settings, one registry variable BUILDKIT_CACHE_STORE_OPT_<key> each, such as

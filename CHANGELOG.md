@@ -2,6 +2,43 @@
 
 All notable changes are listed here, newest first.
 
+## Unreleased
+
+### Security
+
+- The leader no longer creates workers for a pool in the controller's own namespace. Its pool watch now leaves that namespace out, as the shared pool store already did, so a pool written there cannot mount the CA Secret.
+- `helm upgrade` refuses any CRD older than 0.4.0, not only one older than 0.2.0. Before, a 0.3.0 CRD passed the check, and the API server silently dropped newer fields such as an access rule's `exclude`, so a pool could admit repositories its rules excluded. `cargo xtask helm-test` fails when a CRD gains a field the check does not probe.
+- TokenReview starts are limited to 5 a second per client address (IPv6 grouped by /56), a tenth of the global 50 a second, so one address sending forged service-account tokens can no longer take the whole budget. `maxReviewsPerIp: 0` turns this off with the in-flight cap.
+- One owner may hold at most 256 open claims in a pool, GitHub's matrix job limit. A `POST` over it gets `503 pool_exhausted`.
+- `pull_request_target`, `issue_comment`, `workflow_run`, `deployment` and `deployment_status` runs on a base branch get no writable branch cache, because their `ref` is the base branch that every fork-triggered run shares. They read the cache only.
+- The release scans each platform image with Trivy and Syft and attests each SBOM on its platform digest, not only amd64. `cosign verify-attestation` takes the platform digest. Each release run uses its own pending tag, and the publishing job installs a checksum-pinned helm.
+
+### Changed
+
+- A `POST` with a public key another caller already uses answers `404 not_found`, as an unknown allocation does, and another caller's allocation id answers 404 after the same 2 s wait as an unknown one. The allocation API no longer answers 403, and the metrics `result` label for these is `not_found`.
+- GitLab owners include `pipeline_id`, so one pipeline cannot release another's allocation. Allocations made before the upgrade end at their TTL.
+- An OIDC owner longer than the claim allows (1024 characters) is folded to `oidc:<iss>#%sha256=<hex>`, the same for every token of the run, instead of failing every allocation with 500.
+- Access-rule `claims` and `exclude` patterns match boolean and number claims by their JSON text (`true`, `false`, `1`), as the cache trust checks already did. Before, an `exclude` on a boolean claim never matched, and a `*` pattern refused non-string claims.
+- The cache registry refuses a blob or manifest commit with `429` when stored and uploading bytes would pass `maxSize` plus `maxUploadSize`, until the next collection. Before, nothing bounded the store between collections.
+- Budgets charge 64 KiB for each index entry (tag, manifest, manifest reference, link), so many tags or tiny manifests are evicted sooner and the index stays small in memory.
+- A manifest is parsed into the fields the registry reads, so a large manifest no longer costs about 12 times its size in memory. A manifest whose media type is not a visible-ASCII `type/subtype` is refused with `400 MANIFEST_INVALID`.
+- When the API listener is at `api.maxConnections` or `api.maxConnectionsPerIp`, it closes the oldest connection that has not sent a request instead of refusing the new one, and closes a connection that sends no ClientHello within 2 s. A request that finds no free slot gets `503` with `Retry-After: 1`. Each cap now bounds connections before their first request and connections after it, so up to twice as many sockets can be open.
+- A fresh install, or a cluster whose Lease was deleted, gets its first leader after one `leaseDuration` (15 s), so a replica that never saw the holder cannot overlap a live leader.
+- The controller's entry for the cache registry in `buildkitd.toml` replaces the entry a pool sets for that host instead of merging into it.
+- The chart's NOTES and the `watchNamespaces` comment list every cluster-wide right an empty `watchNamespaces` grants.
+
+### Fixed
+
+- A claim status write that loses to a newer claim version is retried after 1 s. Before, it was taken for a deleted claim, and the worker stayed bound to a claim that stayed `Pending`.
+- Claims and pools in a namespace the controller can no longer list are left alone until it can list them again, instead of binding workers and reconciling from their last-seen state.
+- A pod deleted because its Secret could not be created no longer counts as starting, so a short `startTimeout` no longer reports a false `PodStartTimeout`.
+- An upload that expires while a request waits for it is gone for that request, and its reserved quota is released.
+- The Action passes the CA bundle to the tunnel forwarder and the post step as a file under `RUNNER_TEMP`. A bundle over 128 KiB in an environment variable stopped both from starting, so allocations were held until their TTL. The post step releases allocations even when the forwarder never started, and signals the forwarder only when its process is still the forwarder.
+- The tunnel counts a ping as unanswered only once it is sent, and any traffic from the client counts as liveness, so a slow downlink behind a large backlog no longer closes a live tunnel.
+- `Client`'s `Debug` output in `buildkit-controller-api` redacts the bearer token.
+- An allocation wait no longer ends early when a claim of the same name in another namespace is deleted.
+- The `values.yaml` comment for the object-store role annotation names `cache.serviceAccount.annotations`, the registry's ServiceAccount.
+
 ## 0.5.0
 
 ### Added
