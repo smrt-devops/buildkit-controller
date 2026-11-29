@@ -138,7 +138,7 @@ impl Component for Allocator {
             let (backend, certs) = shared.sources(&ctx)?;
             let c = ctx.config();
             let namespace = ctx.namespace().to_owned();
-            let binder = Arc::new(Binder::new(
+            let binder = Binder::new(
                 backend,
                 (ctx.pools(), ctx.pods(), ctx.claims()),
                 certs,
@@ -153,7 +153,8 @@ impl Component for Allocator {
                     registry_host: (!c.registry.host.is_empty()).then(|| c.registry.host.clone()),
                 },
                 shared.metrics(&ctx),
-            ));
+            );
+            let binder = Arc::new(binder.with_unlisted(ctx.claims_unlisted()));
             let metrics = ClaimMetrics::default();
             metrics.register(ctx.metrics());
             let work: Arc<dyn LeaderWork> = Arc::new(Term {

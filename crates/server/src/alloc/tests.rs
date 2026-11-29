@@ -1914,3 +1914,29 @@ async fn a_failure_whose_status_write_conflicts_is_retried() {
     );
     assert!(m.render().contains("invalid_request"));
 }
+
+/// A pending claim of a namespace the claim watch gave up on is as last
+/// listed and may be gone: it binds no worker, and its pool is not counted as
+/// waiting for it. The claims of the other namespaces still bind.
+#[tokio::test]
+async fn claims_of_an_unlisted_namespace_are_left_alone() {
+    let mut e = env();
+    e.binder = e.binder.with_unlisted(
+        [CI].into_iter()
+            .collect::<crate::runtime::stores::Unlisted>(),
+    );
+    let pod = e.warm(0);
+    e.claim(CI, "stale", 0, json!({}));
+    assert!(e.binder.pools_waiting().is_empty());
+    assert_eq!(e.binder.pass(&key()).await, None);
+    assert!(
+        !e.fake.calls().iter().any(|c| c.starts_with("patch ")),
+        "{:?}",
+        e.fake.calls()
+    );
+    assert_eq!(ann(&e.fake.pod(&pod), ANN_ALLOC), Some("free"));
+    let id = e.ci_claim(0, "sa:x/a");
+    assert_eq!(e.binder.pools_waiting(), [key()]);
+    e.binder.pass(&key()).await;
+    assert_eq!(phase(&e.fake.status(OWN, &id)), ClaimPhase::Bound);
+}
