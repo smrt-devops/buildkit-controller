@@ -1,57 +1,116 @@
 name: Docs
 
+# Builds the book on every pull request (which also fails on a broken link,
+# anchor, include or redirect, or a page missing from SUMMARY.md). On main, and
+# after each release, it publishes the versioned site: /main/ from main, one
+# directory per release from the docs asset release.yml attaches, /latest/ and
+# versions.json (docs/book/assemble-site.sh).
 on:
   push:
     branches: [main]
   pull_request:
+  release:
+    types: [published]
+  # release.yml publishes with the workflow token, which does not start a
+  # `release` run, so the finished Release run starts the deploy instead.
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
   workflow_dispatch:
+    inputs:
+      backfill:
+        description: >-
+          A release tag from before the docs asset (only v0.5.0). Builds its docs with
+          that tag's own xtask and attaches them to the release before the deploy.
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
-concurrency:
-  group: pages-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  # Builds the mdBook site on every pull request, which also fails on a
-  # broken repository link. Deploys only from main.
   build:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
-    env:
-      MDBOOK_VERSION: "0.5.4"
-      MDBOOK_SHA256: "3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7"
+    # A newer push or pull request update cancels an older build. The deploy has its own group.
+    concurrency:
+      group: docs-build-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Every published build is of main, also when a release or a Release run starts it.
+          ref: ${{ github.event_name == 'pull_request' && github.ref || 'main' }}
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Install checksum-pinned mdBook
-        run: |
-          set -euo pipefail
-          curl -sSfL --proto =https -o mdbook.tgz \
-            "https://github.com/rust-lang/mdBook/releases/download/v${MDBOOK_VERSION}/mdbook-v${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-          echo "${MDBOOK_SHA256}  mdbook.tgz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/bin"
-          tar -xzf mdbook.tgz -C "$RUNNER_TEMP/bin" mdbook
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - run: cargo xtask docs
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - uses: ./.github/actions/mdbook
+      - run: shellcheck docs/book/*.sh
+      - run: cargo xtask docs --ref main
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name != 'pull_request'
         with:
+          name: docs-main
           path: target/book/html
+          if-no-files-found: error
+          retention-days: 1
 
-  deploy:
-    if: github.event_name != 'pull_request'
-    needs: build
+  # One-off, by hand: give an old release the docs asset newer releases get from release.yml.
+  backfill:
+    if: github.event_name == 'workflow_dispatch' && inputs.backfill != ''
     runs-on: ubuntu-24.04
     permissions:
+      contents: write # upload the asset to the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/mdbook
+      - name: Build the tag's docs with its own xtask
+        env:
+          TAG: ${{ inputs.backfill }}
+        run: bash docs/book/backfill.sh "$TAG" "buildkit-controller-docs-$TAG.tar.gz"
+      - name: Attach them to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.backfill }}
+        run: gh release upload "$TAG" "buildkit-controller-docs-$TAG.tar.gz" --clobber
+
+  deploy:
+    needs: [build, backfill]
+    if: >-
+      always() && github.event_name != 'pull_request' && needs.build.result == 'success' &&
+      (needs.backfill.result == 'success' || needs.backfill.result == 'skipped')
+    runs-on: ubuntu-24.04
+    # Deploys queue instead of cancelling each other, so a deploy is never cut midway.
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      contents: read # list releases and download their docs assets
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: docs-main
+          path: main-html
+      - name: Assemble the versioned site
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash docs/book/assemble-site.sh main-html site
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

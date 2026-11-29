@@ -35,7 +35,7 @@ Clippy denies `unwrap`, `expect` and `unsafe` outside tests. Use `thiserror` for
 
 | Task | What it does |
 |---|---|
-| `cargo xtask crdgen` | Regenerates the CRD YAML in the Helm chart. Never edit that file by hand. `--check` fails when it is stale. |
+| `cargo xtask crdgen` | Regenerates the CRD YAML in the Helm chart and the generated docs pages (`docs/reference/`, the dashboard panel tables). Never edit those by hand. `--check` fails when one is stale. |
 | `cargo xtask helm-test` | Lints the chart and compares `helm template` output with golden files. `--update` rewrites them. |
 | `cargo xtask kind-all` | Runs every kind suite below but soak and perf in one go: one image build, two shared clusters (`bk-all` for most suites side by side, `bk-solo` for `runtime-verify` then `claim-verify`), each suite's output in `target/kind-all/<suite>.log` and a timing table at the end. `--only e2e,helm-verify` runs a subset, `--jobs N` limits how many run at once, `--keep` leaves the clusters running and `--down` deletes them. Soak and perf run only when `--only` names them. |
 | `cargo xtask crd-verify`, `render-verify` | Apply the CRD and sample pools to a throwaway kind cluster with server-side dry run. |
@@ -49,7 +49,7 @@ Clippy denies `unwrap`, `expect` and `unsafe` outside tests. Use `thiserror` for
 | `cargo xtask e2e` | The end-to-end suite on kind: the chart behind Envoy Gateway, with real `docker buildx` builds through it. It pulls the pinned Envoy Gateway chart, Gateway API CRDs and images on the host and loads the images into kind, and publishes the Gateway on host ports 18443 and 18444. With `BK_KIND_SUFFIX` set it uses a port pair derived from the suffix (20000 to 21999) and the work directory `target/e2e-<suffix>`, so runs with different suffixes can share a host. |
 | `cargo xtask perf --loopback` | Runs the in-process loopback edge benchmark. It needs no kind cluster and no Docker. Plain `perf` uses the kind rig. |
 | `cargo xtask image` | Builds the controller image for your architecture. Every task tags the image by a hash of its inputs and skips the build when nothing changed. `--load-kind <cluster>` also loads it into kind. If Docker has no network, `BK_IMAGE_PREINSTALLED=1` builds with the toolchain the rust image ships instead of the pinned one; use it for local builds only. |
-| `cargo xtask docs` | Builds the documentation site with mdBook into `target/book/html` and fails on a broken link to a repository file. Needs `mdbook` on the PATH. |
+| `cargo xtask docs` | Builds the documentation site into `target/book/html` and fails on a broken link, anchor, include or redirect, or a page missing from `SUMMARY.md`. `--ref vX.Y.Z` builds it as that release. Needs mdBook 0.5.4 and mdbook-mermaid 0.17.1 on the PATH; see `docs/project/docs.md`. |
 
 `proxy-verify` and `e2e` run with a `tcp://` `edge.endpoint`, so they cover the `tcp://` path (TLS passthrough); `tunnel-verify` covers the default tunnel path.
 
