@@ -21,6 +21,7 @@ buildkit-controller = { path = "../crates/server", version = "0.5.0", features =
 clap = { workspace = true }
 kube-core = { workspace = true }
 promql-parser = "=0.11.1"
+schemars = { workspace = true }
 serde = { workspace = true }
 serde-saphyr = { workspace = true }
 serde_json = { workspace = true }

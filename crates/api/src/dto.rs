@@ -10,7 +10,7 @@ pub const MAX_BODY_BYTES: usize = 16 * 1024;
 pub const TUNNEL_PATH: &str = "/v1/tunnel";
 
 /// `POST /v1/allocations` request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateAllocationRequest {
     /// Pool namespace (DNS-1123 label).
@@ -33,6 +33,7 @@ pub struct CreateAllocationRequest {
     pub public_key: Option<String>,
     /// Tag of the cache in the caller's scope, so one caller can keep several caches. Defaults to the pool name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
     pub cache_key: Option<CacheKey>,
     /// Whether to use the cache. Defaults to `auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,7 +112,7 @@ impl From<CacheKey> for String {
 }
 
 /// `POST /v1/allocations` response (`201 Created`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AllocationResponse {
     /// Allocation id.
@@ -145,7 +146,7 @@ pub struct AllocationResponse {
 
 /// The `202 Accepted` body of `POST /v1/allocations` and `GET /v1/allocations/{id}`
 /// while the allocation waits in the pool's queue.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingAllocation {
     /// Allocation id. Poll `GET /v1/allocations/{id}?wait=25s` until it is bound.
@@ -158,7 +159,7 @@ pub struct PendingAllocation {
 }
 
 /// `state` of [`PendingAllocation`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum AllocationState {
     /// Waiting for a worker.
@@ -166,7 +167,7 @@ pub enum AllocationState {
 }
 
 /// One entry of `GET /v1/pools`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolSummary {
     /// Pool namespace.
@@ -209,7 +210,7 @@ pub struct PoolSummary {
 }
 
 /// `GET /v1/pools` response.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolList {
     /// True when `edge.endpoint` is unset (each allocation gets its own local
@@ -220,7 +221,7 @@ pub struct PoolList {
 }
 
 /// Machine-readable error codes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     /// HTTP 400 for bad JSON, an unknown field, a TTL out of range, or a missing or bad `publicKey`.
@@ -287,7 +288,7 @@ impl ErrorCode {
 }
 
 /// The `error` object of an error body.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ErrorDetail {
     /// Machine-readable code.
     pub code: ErrorCode,
@@ -296,7 +297,7 @@ pub struct ErrorDetail {
 }
 
 /// Body of every non-2xx response, for example `{"error": {"code": ..., "message": ...}}`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ErrorBody {
     /// The error.
     pub error: ErrorDetail,
