@@ -79,7 +79,7 @@
     },
     {
       "id": 8, "type": "timeseries", "title": "API requests by route and status",
-      "description": "API requests per second by matched route and HTTP status. 401 and 403 are caller access problems, 429 is rate limiting, 503 means the API is not ready. A sustained 5xx on /v1/allocations needs the controller logs.",
+      "description": "API requests per second by matched route and HTTP status. 401 is a token the controller refused, and 404 a pool or allocation the caller cannot see. The API never answers 429: throttling, a busy TokenReview and a full connection limit all show as 503, as do queue timeouts and a missing CA. A sustained 5xx on /v1/allocations needs the controller logs.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 24},
       "fieldConfig": {"defaults": {"unit": "reqps"}},

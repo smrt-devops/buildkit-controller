@@ -8,16 +8,16 @@ The Action runs on `node24`. Pin it to a release tag, `smrt-devops/buildkit-cont
 
 | Input | Required | Default | Description |
 |---|---|---|---|
-| `url` | yes |  | Controller API base URL, e.g. https://bk.example.com:8443 |
+| `url` | yes |  | Controller API base URL, e.g. https://bk.example.com (add :8443 when the chart exposes the API with a LoadBalancer Service). |
 | `pools` | yes |  | Pools to allocate, one &lt;namespace>/&lt;pool> per entry (comma or newline separated). |
 | `ttl` | no |  | Allocation TTL, e.g. 3600, 90m or 1h (default is the pool default). |
-| `queue-timeout` | no |  | How long to wait in the queue, e.g. 300 or 5m (default is the pool default). Also bounds the whole allocation: the Action keeps polling a queued allocation and retrying a 503 with Retry-After, or a queue timeout that ran out, for at most this long (the pool default when unset) plus 60 seconds. |
+| `queue-timeout` | no |  | How long to wait in the queue, e.g. 300 or 5m (default is the pool default). Also bounds the whole allocation: the Action keeps polling a queued allocation, and retrying 5xx answers, connection failures and a queue timeout that ran out, for at most this long (the pool default when unset) plus 60 seconds. |
 | `audience` | no | `buildkit-controller` | OIDC token audience. |
 | `builder-name` | no |  | Name of the buildx builder (default bk-&lt;first allocation id>). |
 | `ca-cert` | no |  | PEM CA certificate to trust for the API listener. When empty, the PEM file named by NODE_EXTRA_CA_CERTS (added to Node's built-in roots) or else SSL_CERT_FILE (replacing the roots) is used for the API calls and the tunnel forwarder; a named file that is missing fails the step. With none of them, system roots. |
 | `cache` | no | `auto` | Whether to use the built-in build cache, auto or none (default auto). |
-| `cache-key` | no |  | Cache tag, so one repository can keep several caches, 1 to 63 of [A-Za-z0-9._-] (default the pool name). |
-| `cache-mode` | no |  | Overrides the mode in cache-to, max or min. |
+| `cache-key` | no |  | Cache tag, so one repository can keep several caches, 1 to 63 of [A-Za-z0-9._-], starting and ending with a letter or digit (default the pool name). |
+| `cache-mode` | no |  | max or min, replacing the controller's mode=max in cache-to (default max). |
 | `cache-from` | no |  | Extra --cache-from values, one per line, added after the ones the controller returns. |
 
 ## Outputs

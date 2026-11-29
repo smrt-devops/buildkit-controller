@@ -1,35 +1,97 @@
 # Capacity and scaling
 
-<!-- BRIEF
-Reader: operators and platform engineers sizing a deployment.
-Covers: sizing the controller (memory formula, replicas, HPA), the cache registry, and pools (scaling.max, worker
-requests and limits, node capacity), how the reconciler scales, and the metrics that show it.
-Sources moved below: docs/operations.md:132-153 (Sizing, Scaling).
-Docs audit rows: docs/operations.md:150-151, review-docs "Duplication and structure" (Memory sizing formula in five places).
-Old line numbers refer to commit 7d3a2a5.
--->
-
-<!-- Moved from docs/operations.md:132-153. -->
+A deployment has three parts to size: the pools, which hold the workers that run builds; the controller replicas, which carry every build's bytes through the edge; and the cache registry. This page sizes each part, explains how the reconciler scales a pool, and names the metrics that show whether the sizes hold.
 
 ## Sizing
 
-- Pool size. Set `scaling.max` to the number of builds you want to run at once. Each worker pod requests 500m CPU, 1Gi memory and 1Gi ephemeral storage by default, with limits of 4Gi memory and 20Gi ephemeral storage. Override these in `spec.template.spec.containers[0].resources`. Limits must include `memory` and `ephemeral-storage`.
-- Worker storage. A worker has no volume. Its BuildKit state is an `emptyDir` that disappears with the pod, and the ephemeral-storage limit bounds it. `spec.workers.stateSizeLimit` caps the `emptyDir` explicitly.
-- Cache storage. With the default volume, the cache registry keeps its store on one PVC (`cache.persistence`, 60Gi by default, the cluster's default StorageClass unless `cache.persistence.storageClass` is set). With an object store (`cache.store.url`) there is no volume to size; see [Sizing a store](../install/build-cache.md#sizing-a-store). The rest of this item is about the volume. It must hold `cache.maxSize` (40Gi) plus `cache.maxUploadSize` (10Gi): blobs of uploads in progress sit on the volume beside the stored cache until their upload ends, and garbage collection only enforces `maxSize` on what is stored. A volume smaller than the sum can fill during a burst of pushes, and then writes fail and builds run uncached. When you raise `cache.maxSize`, raise `cache.persistence.size` with it. `cache.poolMaxSize` (10Gi) caps each pool that sets no `spec.workers.cache.maxSize`, and the pools' budgets together can exceed `cache.maxSize`, in which case the budget of the whole store decides. Resize the claim with your storage class's volume expansion, or recreate it (the cache restarts empty). See [Build cache](../install/build-cache.md#build-cache).
-- Controller. The chart defaults are 2 replicas, a 100m CPU and 128Mi memory request, and a 1536Mi memory limit. The edge copies bytes for every build, so watch CPU on the replicas under heavy load and raise `replicaCount` or enable `autoscaling` (CPU-based HPA). The limit is the baseline (about 14 MiB) plus `edge.maxConnections` times 460 KiB (200 KiB for a `tcp://` connection: two 64 KiB copy buffers and two TLS sessions; 460 KiB for a tunnelled connection at worst: the 200 KiB of a TCP edge connection, a 64 KiB HTTP/2 stream window, up to 128 KiB of WebSocket read buffer and message, and one 65 KiB outgoing frame), plus `edge.maxHandshakes` times 280 KiB for a handshake in progress. Tunnels share the handshake budget. At the defaults (2000 connections, 1024 handshakes) the total is about 1.16 GiB, so the 1536Mi limit leaves about 344 MiB of margin. Lower `edge.maxConnections` or `edge.maxHandshakes` to lower the limit, or raise `resources.limits.memory` together with them. One allocation may hold at most 64 edge connections per replica; a plain build uses 2. Per replica, the edge allows 2000 established connections (`edge.maxConnections`), a quarter of them for the allocations of one pool namespace, and 1024 connections in the TLS handshake (`edge.maxHandshakes`), 32 of them from one client address (`edge.maxHandshakesPerIp`). Over a handshake cap the edge closes the oldest handshake in progress, not the new connection, and it closes a connection that sends no TLS ClientHello within 2 s. The edge accepts TLS 1.3 only. The API allows 4096 connections (`api.maxConnections`), 128 of them from one client address (`api.maxConnectionsPerIp`). An IPv6 client address is its /64 on the edge and its /56 on the API. Other connections over a cap are closed on accept and logged at `debug`. ServiceAccount tokens that are not cached cost a TokenReview: at most 50 a second and `auth.serviceAccount.maxConcurrentReviews` (32) in flight per replica, 4 of them for one client address. The per-address caps count the source address the controller sees, so they need source-IP preservation. With `service.type: LoadBalancer` the chart sets `service.externalTrafficPolicy: Local` for that. Behind a Gateway without [PROXY protocol](../install/exposure.md#proxy-protocol), with `Cluster`, a load balancer that rewrites the source, a proxy, or runners behind one NAT address, many clients share one address. Turn on PROXY protocol where the proxy supports it, or raise `api.maxConnectionsPerIp`, `edge.maxHandshakesPerIp` and `auth.serviceAccount.maxReviewsPerIp`, or set them to 0 to disable them. Behind a Gateway the chart already sets `edge.maxHandshakesPerIp` to 0 (see [Exposure](../install/exposure.md#exposure)).
-- Load balancer and gateway. Queued requests are short polls, so only long quiet builds need the idle timeout of the load balancer or gateway raised. See [Exposure](../install/exposure.md#exposure) and the table in [the chart README](../install/exposure.md#load-balancer-idle-timeout).
-- Quotas. Pods count against the pool namespace's ResourceQuota. A refused create shows as `Degraded=True/PodCreateFailed`.
+### Pools
+
+- Set `scaling.max` to the number of builds you want to run at once. Each build holds one worker for its whole allocation.
+- Each worker pod requests 500m CPU, 1Gi memory and 1Gi ephemeral storage by default, with limits of 4Gi memory and 20Gi ephemeral storage. Override them in `spec.template.spec.containers[0].resources`. The limits must include `memory` and `ephemeral-storage`.
+- A worker has no volume. Its BuildKit state is an `emptyDir` that goes with the pod, bounded by the ephemeral-storage limit. `spec.workers.stateSizeLimit` caps the `emptyDir` explicitly.
+- The nodes must fit `scaling.max` workers at their requests, plus the warm floor of every other pool on them. A worker that cannot be scheduled does not become Ready within `spec.workers.startTimeout` (2 minutes), and the pool shows `Degraded=True/PodStartTimeout`.
+- Worker pods count against the pool namespace's ResourceQuota. A refused create shows as `Degraded=True/PodCreateFailed`.
+
+[Designing pools](../install/pools.md) covers platforms, schedules and pool layout.
+
+### Controller replicas
+
+The chart defaults are 2 replicas, each with a 100m CPU and 128Mi memory request and a 1536Mi memory limit. The edge copies the bytes of every build, so CPU is what runs out first under heavy load. Watch CPU on the replicas, and raise `replicaCount` or turn on `autoscaling` (a CPU-based HorizontalPodAutoscaler, 2 to 4 replicas at 80 percent by default). Scale-in is safe: a stopping replica keeps its builds until they end (see [Stopping a replica](lifecycle.md#stopping-a-replica)).
+
+The memory limit must cover the worst case of the edge's caps:
+
+```text
+memory limit = 14 MiB + edge.maxConnections × 460 KiB + edge.maxHandshakes × 280 KiB
+```
+
+- 14 MiB is the baseline of an idle replica.
+- 460 KiB is a tunnelled connection at worst: the 200 KiB of a `tcp://` connection (two 64 KiB copy buffers and two TLS sessions), a 64 KiB HTTP/2 stream window, up to 128 KiB of WebSocket read buffer and message, and one 65 KiB outgoing frame. A `tcp://` connection costs 200 KiB.
+- 280 KiB is a TLS handshake in progress. Tunnels share the handshake budget.
+
+At the defaults (2000 connections, 1024 handshakes) the total is about 1.16 GiB, so the 1536Mi limit leaves about 344 MiB of margin. To lower the limit, lower `edge.maxConnections` or `edge.maxHandshakes` with it. To raise the caps, raise `resources.limits.memory` with them.
+
+### Connection caps
+
+Each replica caps its connections, so one client or one tenant cannot use up a replica:
+
+| Cap | Default | Value |
+|---|---|---|
+| `edge.maxConnections` | 2000 | Established edge connections per replica, tunnels included. |
+| One pool namespace | a quarter of `edge.maxConnections` | Connections for the allocations of one pool namespace. |
+| One allocation | 64 | Connections for one allocation on one replica. A plain build uses 2. |
+| `edge.maxHandshakes` | 1024 | Edge connections still in the TLS handshake. |
+| `edge.maxHandshakesPerIp` | 32 | Edge handshakes from one client address. |
+| `api.maxConnections` | 4096 | API connections before their first request, and again after it. |
+| `api.maxConnectionsPerIp` | 128 | The same, from one client address. |
+| `auth.serviceAccount.maxConcurrentReviews` | 32 | TokenReviews in flight per replica. |
+| `auth.serviceAccount.maxReviewsPerIp` | 4 | TokenReviews in flight from one client address. With it, 5 new reviews a second from one address. |
+
+The edge accepts TLS 1.3 only, and closes a connection that sends no ClientHello within 2 s. Over a handshake cap it closes the oldest handshake in progress, not the new connection, so stalled clients cannot lock out new ones. The edge counts each refusal in `buildkit_edge_connections_total` as `connection_limit`, `namespace_limit`, `allocation_limit`, `handshake_limit` or `peer_handshake_limit`.
+
+The API works the same way. A new connection over `api.maxConnections` or `api.maxConnectionsPerIp` closes the oldest connection that has not sent a request yet. A request that finds every established slot taken gets `503 not_ready` with `Retry-After: 1`, which the Action and the script retry. The two halves of each cap are counted apart, so up to twice the cap of sockets can be open at once.
+
+A ServiceAccount token that is not cached costs a TokenReview: at most 50 start a second on each replica, 5 a second from one address. A caller over a review limit gets `503 upstream_error` with `Retry-After: 2`.
+
+The per-address caps count the source address the controller sees. An IPv6 address counts as its /64 on the edge and its /56 on the API. They need the client's real address:
+
+- With `service.type: LoadBalancer`, the chart sets `service.externalTrafficPolicy: Local` to keep it.
+- Behind a Gateway without PROXY protocol, behind a proxy, or with many runners behind one NAT address, all clients share one address. The chart renders `edge.maxHandshakesPerIp` as 0 (no cap) behind a Gateway when the address would be the Gateway's. Turn on PROXY protocol where the proxy supports it, or raise the per-address caps, or set them to 0 to turn them off.
+
+[Exposure](../install/exposure.md) covers PROXY protocol and the Gateway settings. Connections refused at a cap are logged at `debug`.
+
+### Cache registry
+
+With the default volume, the cache registry keeps its store on one PersistentVolumeClaim (`cache.persistence.size`, 60Gi, on the cluster's default StorageClass unless `cache.persistence.storageClass` is set). The volume must hold `cache.maxSize` (40Gi) plus `cache.maxUploadSize` (10Gi). Uploads in progress sit on the volume beside the stored cache until they end, and garbage collection enforces `maxSize` only on what is stored. Between collections, the registry refuses a push that would take stored and uploading bytes past that sum with `429`. When you raise `cache.maxSize`, raise `cache.persistence.size` with it. Resize the claim with your storage class's volume expansion, or recreate it, which empties the cache.
+
+`cache.poolMaxSize` (10Gi) caps each pool that sets no `spec.workers.cache.maxSize`. The pools' budgets together may exceed `cache.maxSize`, and then the budget of the whole store decides. With an object store (`cache.store.url`) there is no volume to size. [Build cache](../install/build-cache.md) covers the store and its sizing, and [Limits and quotas](../ci/limits.md#cache-keys-and-sizes) lists every cache limit.
+
+The registry pod requests 100m CPU and 128Mi memory, with a 512Mi memory limit (`cache.resources`).
+
+### Load balancer and gateway
+
+A queued allocation is a series of short polls, so no allocation request needs a long gateway timeout. Only the build connections live long. See [Exposure](../install/exposure.md) for the idle timeouts to set on each kind of load balancer.
 
 ## Scaling
 
-The reconciler keeps `max(effective min, pending claims)` pods warm, capped at `scaling.max`. The pending claims are the pool's queue.
+The reconciler keeps `max(effective floor, pending claims)` free pods per pool, never more than `scaling.max` pods in all. The pending claims are the pool's queue.
 
-- `scaling.min` is the floor. The default is 0, so an idle pool costs nothing and the first build pays a pod start.
-- `scaling.schedule` raises the floor in time windows (days, `HH:MM` start and end, and a `min`). The effective floor is the larger of `scaling.min` and every open window. `scaling.timeZone` is an IANA zone and defaults to UTC.
-- `scaling.idleTimeout` (10 minutes by default) is how long a free pod above the floor lives before the reconciler removes it. It is also how long a delivered allocation may go without an edge connection before the leader releases it (see [Abandoned allocations](lifecycle.md#abandoned-allocations)).
-- When the pool is at `max`, requests wait in the pool's queue for `allocation.queueTimeout` (2 minutes by default), in the order they arrived. Callers can ask for a longer wait, capped by `allocation.maxQueueTimeout` (10 minutes by default, up to 1 hour). A claim that is still pending then fails with `QueueTimeout`, and the client gets `pool_exhausted`. Set it to `0s` to fail at once. The wait is not one open request: the client polls (see [Using it from CI](../ci/other-ci.md#how-an-allocation-completes)).
-- An allocation lasts `defaultTTL` (1 hour) and never more than `maxTTL` (24 hours). The time counts from the moment the request wins a worker, after any queue wait, so a cold pod start comes out of the TTL. Releasing early frees the pod immediately.
-- Fair share: while a claim of another owner waits for a pool, an owner (an OIDC run, a ServiceAccount or pod, a claim) that holds half of `scaling.max` workers, at least 1, binds no more. A worker that frees goes to the other owner first, even when this owner's claim is older. With nobody else waiting, one owner may use the whole pool, so a single tenant or one wide CI matrix is not capped. Fair share never takes back a bound worker: a claim frees its worker only at release, at expiry, or when it goes unused for `scaling.idleTimeout`.
-- Open claims per owner: the API refuses a new allocation with `503 pool_exhausted` while its owner already holds or waits for 256 claims of the pool. 256 is GitHub Actions' limit on the jobs of one matrix, so a real CI run never reaches it. The cap is fixed. It only stops one caller from filling the store with claims.
-Check the state with `kubectl get bkp -A`. The Warm, Allocated and Waiting columns show pods and queued requests. `kubectl get bkc -A` lists the queue itself: each claim with its pool and phase, and the recently finished ones. Add `--sort-by=.metadata.creationTimestamp` to see the queue order.
+- `scaling.min` is the floor, 0 by default. An idle pool then costs nothing, and its first build pays a pod start.
+- `scaling.schedule` raises the floor in time windows: days, an `HH:MM` start and end, and a `min`. The effective floor is the largest of `scaling.min` and every open window. `scaling.timeZone` is an IANA zone and defaults to UTC.
+- `scaling.idleTimeout` (10 minutes) is how long a free pod above the floor lives before the reconciler removes it. It also releases a delivered allocation that has no build connection for that long (see [Abandoned allocations](lifecycle.md#abandoned-allocations)).
+- At `scaling.max`, requests wait in the pool's queue for `allocation.queueTimeout` (2 minutes), in the order they arrived, except that fair share lets other owners go first. [Limits and quotas](../ci/limits.md#workers-per-caller) describes fair share and the per-owner cap.
+- A worker is used for one allocation only. When the allocation ends, the reconciler deletes the pod and starts a new one if the floor or the queue needs it.
 
+`kubectl get bkp -A` shows each pool's Min, Max, Warm, Allocated and Waiting columns, its platforms and readiness. `kubectl get bkc -A --sort-by=.metadata.creationTimestamp` lists the queue itself in order: each claim with its pool and phase, and the recently finished ones.
+
+## The metrics that show it
+
+| Question | Metric |
+|---|---|
+| Is the pool big enough? | `buildkit_pool_pods{state="allocated"}` against `buildkit_pool_max`, and `buildkit_pool_waiting`. Waiting claims with every worker allocated mean demand above `scaling.max`. |
+| Is the floor right? | `buildkit_allocation_duration_seconds{path}`: `warm` binds found a ready worker, `cold` binds waited for a pod start. Many cold binds at busy hours call for a higher `scaling.min` or a schedule window. |
+| Do callers give up? | `buildkit_queue_wait_seconds{result="timeout"}` and `buildkit_allocations_total{result="pool_exhausted"}`. |
+| How long are workers held? | `buildkit_allocation_held_seconds{reason}`. `scaling.max` × 3600 divided by its median in seconds is the builds per hour the pool can finish. |
+| Are the replicas near a cap? | `buildkit_edge_active_connections` against `edge.maxConnections`, and the `_limit` results of `buildkit_edge_connections_total`. |
+| Is the cache big enough? | `buildkit_registry_stored_bytes` against `cache.maxSize`, and `buildkit_registry_gc_evicted_manifests_total{budget}`. |
+
+The pools dashboard shows most of these per pool. See [Dashboards](dashboards.md#capacity-against-scalingmax).

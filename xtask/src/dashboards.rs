@@ -646,6 +646,34 @@ mod tests {
         check(&d, &families()).problems
     }
 
+    /// `examples/prometheus-rules.yaml` names only declared families and
+    /// labels, and every expression parses.
+    #[test]
+    fn example_alert_rules_pass_every_check() {
+        let file = crate::root().join("examples/prometheus-rules.yaml");
+        let rule: Value = serde_saphyr::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let rules: Vec<&Value> = rule
+            .pointer("/spec/groups")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|g| g.get("rules").and_then(Value::as_array))
+            .flatten()
+            .collect();
+        assert!(rules.len() >= 10, "only {} rules", rules.len());
+        let mut problems = Vec::new();
+        for r in rules {
+            let name = text(r, "alert");
+            let expr = text(r, "expr");
+            assert!(
+                !name.is_empty() && !expr.is_empty(),
+                "a rule without alert or expr: {r}"
+            );
+            problems.extend(one(expr).into_iter().map(|p| format!("{name}: {p}")));
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
     #[test]
     fn families_resolve_with_their_suffixes() {
         assert!(one("sum(rate(buildkit_allocations_total[5m]))").is_empty());
