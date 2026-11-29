@@ -1,0 +1,163 @@
+# Alert rules for buildkit-controller, as a Prometheus Operator PrometheusRule.
+# Apply it in a namespace your Prometheus reads rules from, and give it the labels
+# your Prometheus ruleSelector asks for. For a plain Prometheus, copy spec.groups
+# into a rule file. The thresholds are starting points: tune them to your load.
+#
+# Every expression is checked against the metric families and labels the code
+# declares, by the xtask test example_alert_rules_pass_every_check.
+# docs/operate/observability.md explains each alert.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: buildkit-controller
+  namespace: buildkit-system
+spec:
+  groups:
+    - name: buildkit-controller
+      rules:
+        - alert: BuildKitControllerAbsent
+          expr: absent(buildkit_leader)
+          for: 5m
+          labels: {severity: critical}
+          annotations:
+            summary: No controller replica is scraped.
+            description: Prometheus scrapes no buildkit_leader series. The controller is down, or the scrape of its metrics Service is broken.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/observability.html#scraping
+        - alert: BuildKitNoLeader
+          expr: sum(buildkit_leader) == 0
+          for: 2m
+          labels: {severity: critical}
+          annotations:
+            summary: No replica holds the leader Lease.
+            description: Without a leader no claim binds, no pool scales and no worker is released. Check the replicas and the Lease.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/troubleshooting.html#no-leader
+        - alert: BuildKitCAInvalid
+          expr: min(buildkit_ca_valid) == 0
+          for: 2m
+          labels: {severity: critical}
+          annotations:
+            summary: A replica has no usable CA.
+            description: The API answers 503 ca_unavailable on that replica. Check the leader's logs and the CA Secret.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/troubleshooting.html#pool-conditions
+        - alert: BuildKitCAExpiring
+          expr: min(buildkit_cert_not_after_seconds{kind=~"client_ca|internal_ca"}) - time() < 365 * 86400
+          for: 1h
+          labels: {severity: warning}
+          annotations:
+            summary: A controller CA expires within a year.
+            description: The CAs do not renew themselves. Rotate them during a quiet period.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/lifecycle.html#ca-rotation
+        - alert: BuildKitEdgeCertNotRenewed
+          expr: min(buildkit_cert_not_after_seconds{kind="edge_serving"}) - time() < 7 * 86400
+          for: 1h
+          labels: {severity: warning}
+          annotations:
+            summary: The edge serving certificate expires within 7 days.
+            description: A self-issued certificate renews with a third of its 30 days left, so it has not renewed. With edge.tls.secretName, renew that Secret.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/troubleshooting.html#certificate-errors
+        - alert: BuildKitCertLoadErrors
+          expr: sum(increase(buildkit_cert_load_errors_total[10m])) > 0
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: A replica fails to load the CA bundle or the edge certificate.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/troubleshooting.html#certificate-errors
+        - alert: BuildKitPoolSaturated
+          expr: max by (namespace, pool) (buildkit_pool_waiting) > 0
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: Claims have waited for pool {{ $labels.namespace }}/{{ $labels.pool }} for 10 minutes.
+            description: Demand is above scaling.max, or workers start too slowly. Compare allocated workers with buildkit_pool_max.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/troubleshooting.html#builds-wait-in-the-queue
+        - alert: BuildKitQueueTimeouts
+          expr: sum by (namespace, pool) (increase(buildkit_allocations_total{result="pool_exhausted"}[10m])) > 0
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: Allocations in {{ $labels.namespace }}/{{ $labels.pool }} run out of queue time.
+            description: Jobs fail with 503 pool_exhausted. Raise scaling.max or the queue timeout.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/troubleshooting.html#builds-wait-in-the-queue
+        - alert: BuildKitAllocationErrors
+          expr: |
+            sum(rate(buildkit_allocations_total{result=~"internal|not_ready|ca_unavailable|upstream_error|pod_lost"}[10m]))
+              / sum(rate(buildkit_allocations_total[10m])) > 0.05
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: More than 5 percent of allocations fail on the controller side.
+            description: Client errors such as 401 and 404 are left out. Read the result label of buildkit_allocations_total.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/troubleshooting.html#api-errors
+        - alert: BuildKitWorkersLost
+          expr: sum by (namespace, pool) (increase(buildkit_releases_total{reason=~"pod_lost|failed"}[30m])) > 3
+          for: 0m
+          labels: {severity: warning}
+          annotations:
+            summary: Workers of {{ $labels.namespace }}/{{ $labels.pool }} go away during builds.
+            description: Allocated worker pods were evicted, deleted or exited. Check node pressure and the worker logs.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/troubleshooting.html#builds-fail-mid-way
+        - alert: BuildKitEdgeStoreStale
+          expr: sum(increase(buildkit_edge_connections_total{result="store_stale"}[5m])) > 0
+          for: 5m
+          labels: {severity: critical}
+          annotations:
+            summary: The edge refuses connections because its caches are stale.
+            description: A pool or pod watch has not listed for 60 seconds. The Kubernetes API is down or unreachable from the controller.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/troubleshooting.html#kubernetes-api-outages
+        - alert: BuildKitEdgeConnectionCaps
+          expr: sum by (result) (increase(buildkit_edge_connections_total{result=~"connection_limit|namespace_limit|allocation_limit"}[10m])) > 0
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: The edge refuses connections at a cap ({{ $labels.result }}).
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/capacity.html#connection-caps
+        - alert: BuildKitWatchNamespaceUnlisted
+          expr: max by (kind, namespace) (buildkit_watch_namespace_unlisted) == 1
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: A {{ $labels.kind }} watch cannot list namespace {{ $labels.namespace }}.
+            description: Pools and claims there are left alone until the namespace lists again. Check the RBAC of the controller and the registry.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/troubleshooting.html#kubernetes-api-outages
+        - alert: BuildKitJWKSFetchFailing
+          expr: sum by (issuer) (increase(buildkit_jwks_fetch_total{result="error"}[10m])) > 5
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: The controller cannot fetch the signing keys of {{ $labels.issuer }}.
+            description: Tokens from this issuer fail with 503 upstream_error once the cached keys age out.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/troubleshooting.html#api-errors
+        - alert: BuildKitCacheAbsent
+          # Remove this rule when the chart runs with cache.enabled: false.
+          expr: absent(buildkit_registry_stored_bytes)
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: The cache registry is not scraped.
+            description: Builds run uncached while the registry is down. Check the registry pod and the scrape of its Service.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/troubleshooting.html#cache-outages
+        - alert: BuildKitCacheNearBudget
+          # 40 GiB is the chart default of cache.maxSize: set it to yours.
+          expr: max(buildkit_registry_stored_bytes) > 0.9 * 40 * 1024 ^ 3
+          for: 15m
+          labels: {severity: warning}
+          annotations:
+            summary: The build cache holds more than 90 percent of cache.maxSize.
+            description: Garbage collection evicts the oldest caches. If evictions run all day, raise cache.maxSize and the volume with it.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/capacity.html#cache-registry
+        - alert: BuildKitCacheErrors
+          expr: sum(rate(buildkit_registry_requests_total{status=~"5.."}[5m])) > 0
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: The cache registry answers 5xx.
+            description: The volume or the object store is failing. Builds lose their cache writes.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/troubleshooting.html#cache-outages
+        - alert: BuildKitCacheFull
+          expr: sum(increase(buildkit_registry_requests_total{status="429"}[15m])) > 10
+          for: 15m
+          labels: {severity: warning}
+          annotations:
+            summary: The cache registry refuses pushes with 429.
+            description: Stored and uploading bytes reach cache.maxSize plus cache.maxUploadSize, or uploads in progress reach cache.maxUploadSize.
+            runbook_url: https://smrt-devops.github.io/buildkit-controller/latest/operate/troubleshooting.html#cache-outages
