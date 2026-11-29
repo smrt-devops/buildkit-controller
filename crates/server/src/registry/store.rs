@@ -872,8 +872,24 @@ impl Store {
         let Some(slot) = self.uploads().get(id).cloned() else {
             return Ok(None);
         };
+        self.lock_upload(repo, id, slot)
+    }
+
+    /// Locks `slot`, which the map held as the upload `id`. Expiry may have
+    /// ended the upload since the lookup; once locked, it is checked to be in
+    /// the map still, and nothing else can end it while the lock is held.
+    fn lock_upload(
+        &self,
+        repo: &str,
+        id: &str,
+        slot: Slot,
+    ) -> Result<Option<OwnedMutexGuard<Upload>>, ()> {
         let up = slot.try_lock_owned().map_err(|_| ())?;
-        Ok((up.repo == repo).then_some(up))
+        let open = self
+            .uploads()
+            .get(id)
+            .is_some_and(|s| Arc::ptr_eq(s, OwnedMutexGuard::mutex(&up)));
+        Ok((open && up.repo == repo).then_some(up))
     }
 
     /// Ends the upload `id` and deletes what it received.
@@ -1545,5 +1561,21 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    /// Expiry can end an upload after a request has looked it up and before
+    /// the request locks it. The request then finds no upload, so it cannot
+    /// reserve bytes that no later end gives back.
+    #[tokio::test]
+    async fn an_upload_that_expires_before_its_lock_is_gone() {
+        let store = Store::open(Arc::new(InMemory::new()), LIMITS, Parts::Direct)
+            .await
+            .unwrap();
+        let id = store.start_upload("ns/p/app", "w").unwrap().unwrap();
+        let slot = store.uploads().get(&id).cloned().unwrap();
+        assert_eq!(store.expire_uploads(Duration::ZERO).await, 1);
+        assert!(store.lock_upload("ns/p/app", &id, slot).unwrap().is_none());
+        let q = store.quota();
+        assert_eq!((q.bytes, q.owners.len()), (0, 0));
     }
 }
