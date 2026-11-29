@@ -418,15 +418,21 @@ fn branch_scopes_are_per_branch_and_repository() {
 }
 
 /// `pull_request_target`, `issue_comment` and the other fork-capable events
-/// carry the base ref. Each gets a branch scope apart from an untrusted
-/// `workflow_dispatch` or push of that ref, and from each other.
+/// carry the base ref, which every fork's run shares, so they get no branch
+/// scope and only read. On a pull request's ref each gets a branch scope of
+/// its own, apart from an untrusted `workflow_dispatch` of that ref and from
+/// each other.
 #[test]
-fn fork_capable_events_on_the_base_ref_get_their_own_branch_scope() {
+fn fork_capable_events_on_the_base_ref_only_read() {
     let p = pool();
-    let main = |event: &str| {
-        let who = with_claims(oidc_unprotected(event), &json!({"ref": "refs/heads/main"}));
-        cache::branch_scope(&p, &who).unwrap()
+    let on = |event: &str, git_ref: &str| {
+        let who = with_claims(oidc_unprotected(event), &json!({"ref": git_ref}));
+        cache::branch_scope(&p, &who)
     };
+    for e in cache::READ_ONLY_EVENTS {
+        assert_eq!(on(e, "refs/heads/main"), None, "{e}");
+    }
+    let main = |event: &str| on(event, "refs/heads/main").unwrap();
     let dispatch = main("workflow_dispatch");
     assert_eq!(dispatch, main("push"), "other events hash as before");
     assert_eq!(
@@ -450,9 +456,9 @@ fn fork_capable_events_on_the_base_ref_get_their_own_branch_scope() {
             None
         )
     );
-    let mut seen = vec![dispatch];
+    let mut seen = vec![on("workflow_dispatch", "refs/pull/7/merge").unwrap()];
     for e in cache::READ_ONLY_EVENTS {
-        let s = main(e);
+        let s = on(e, "refs/pull/7/merge").unwrap();
         assert!(!seen.contains(&s), "{e}");
         seen.push(s);
     }
