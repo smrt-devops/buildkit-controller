@@ -550,9 +550,12 @@ async fn a_stalled_h2_handshake_frees_its_slot_and_keeps_the_connection() {
     let mut r = start(stalling_knobs()).await;
     let mut send = h2_conn(&r).await;
     let mut stalled = h2_websocket(&mut send).await;
-    // The connection holds the only API slot; a second one is closed.
-    assert!(
-        api_tls_alpn(r.api, &r.ca(), b"h2").await.is_err(),
+    // The connection holds the only established API slot; a second one's
+    // first request is refused.
+    let mut second = h2_conn(&r).await;
+    assert_eq!(
+        h2_connect(&mut second, "websocket").await.status(),
+        hyper::StatusCode::SERVICE_UNAVAILABLE,
         "the tunnel's connection keeps its API slot"
     );
     // Another :protocol on the same connection is refused, not upgraded.

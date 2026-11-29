@@ -48,7 +48,10 @@ use crate::edge::{Arrival, BoxIo, TunnelDoor};
 /// (its read side has ended), and a tunnel the edge is not polling for reads is
 /// not pinged either.
 pub const PING_EVERY: Duration = Duration::from_secs(20);
-/// A tunnel that leaves this many pings in a row unanswered is closed.
+/// A tunnel that leaves this many sent pings in a row unanswered is closed.
+/// Any frame from the client answers, and so does a write the socket took:
+/// behind a large backlog in either direction the pong itself comes late,
+/// while the traffic shows the peer is alive.
 const MISSED_PINGS: u32 = 2;
 /// The largest binary message a client may send, one frame or the sum of its
 /// fragments; a larger one closes the tunnel. tungstenite buffers a whole
@@ -260,8 +263,8 @@ fn unavailable() -> Response {
 /// A WebSocket as a byte stream: the payloads of the binary frames read, in
 /// order, and each write sent as one binary frame. A close frame or EOF ends
 /// the read side (the close is answered, as RFC 6455 requires); a text frame,
-/// a message over [`MAX_MESSAGE`] (one frame or its fragments), or two unanswered pings in a row
-/// fail it. Shutting down sends a close frame.
+/// a message over [`MAX_MESSAGE`] (one frame or its fragments), or [`MISSED_PINGS`] sent pings
+/// in a row with no sign of life in between fail it. Shutting down sends a close frame.
 ///
 /// The pings go out from [`AsyncRead::poll_read`], which the edge polls for
 /// as long as it waits for the client.
@@ -270,9 +273,10 @@ pub struct WsBytes<S> {
     /// The rest of the last binary payload.
     pending: Bytes,
     ping: Interval,
-    /// Pings sent since the last pong.
+    /// Pings sent since the last frame read from the client or write the
+    /// socket took. A ping still waiting behind a stalled write is not counted.
     unanswered: u32,
-    /// A ping is due and not yet queued.
+    /// A ping is due and not yet queued; ticks while it waits add no other.
     ping_due: bool,
     /// Queued control frames (a ping, the answer to a close) are not yet
     /// flushed.
@@ -312,7 +316,7 @@ fn io_error(e: WsError) -> io::Error {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> WsBytes<S> {
     /// Ticks the ping timer, queues a due ping and drives queued control
-    /// frames out. Fails once [`MISSED_PINGS`] pings went unanswered.
+    /// frames out. Fails once [`MISSED_PINGS`] sent pings went unanswered.
     fn poll_control(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         while self.ping.poll_tick(cx).is_ready() {
             if self.unanswered >= MISSED_PINGS {
@@ -321,7 +325,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsBytes<S> {
                     "tunnel pings unanswered",
                 ));
             }
-            self.unanswered += 1;
             self.ping_due = true;
         }
         if self.ping_due {
@@ -330,6 +333,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsBytes<S> {
                     Pin::new(&mut self.ws)
                         .start_send(Message::Ping(Bytes::new()))
                         .map_err(io_error)?;
+                    self.unanswered += 1;
                     self.ping_due = false;
                     self.flush_due = true;
                 }
@@ -370,12 +374,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsBytes<S> {
                 return Poll::Ready(Ok(()));
             }
             this.poll_control(cx)?;
-            match ready!(Pin::new(&mut this.ws).poll_next(cx)) {
+            let next = ready!(Pin::new(&mut this.ws).poll_next(cx));
+            if matches!(next, Some(Ok(_))) {
+                // Any frame from the client shows it is alive, not only a pong.
+                this.unanswered = 0;
+            }
+            match next {
                 Some(Ok(Message::Binary(b))) => this.pending = b,
-                Some(Ok(Message::Pong(_))) => this.unanswered = 0,
+                Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
                 // tungstenite queues the pong itself.
                 Some(Ok(Message::Ping(_))) => this.flush_due = true,
-                Some(Ok(Message::Frame(_))) => {}
                 // EOF ends the stream as a close frame does.
                 Some(
                     Ok(Message::Close(_))
@@ -404,7 +412,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsBytes<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        // Ready only once the socket took the previous frame (no write
+        // buffer), so a slow reader behind a long backlog counts as alive.
         ready!(Pin::new(&mut this.ws).poll_ready(cx)).map_err(io_error)?;
+        this.unanswered = 0;
         let n = buf.len().min(WRITE_CHUNK);
         Pin::new(&mut this.ws)
             .start_send(Message::Binary(Bytes::copy_from_slice(&buf[..n])))

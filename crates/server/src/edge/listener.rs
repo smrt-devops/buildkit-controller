@@ -150,14 +150,40 @@ impl<K: Hash + Eq> Drop for Slot<K> {
     }
 }
 
-/// The longest the edge waits for a complete `ClientHello`, within
-/// `handshake_timeout`. A peer that sends nothing, or a partial hello, is
-/// dropped long before the full handshake budget runs out.
+/// The longest the edge and the API listener wait for a complete
+/// `ClientHello`, within the handshake timeout. A peer that sends nothing, or
+/// a partial hello, is dropped long before the full handshake budget runs out.
 const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// TLS on `io` with `config`: the `ClientHello` within
+/// [`CLIENT_HELLO_TIMEOUT`] and the whole handshake within `timeout`.
+/// `Err(None)` when either runs out.
+pub(crate) async fn accept_tls<IO>(
+    io: IO,
+    config: Arc<rustls::ServerConfig>,
+    timeout: Duration,
+) -> Result<TlsStream<IO>, Option<std::io::Error>>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let start = Instant::now();
+    let hello = tokio::time::timeout(
+        CLIENT_HELLO_TIMEOUT.min(timeout),
+        LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io),
+    )
+    .await
+    .map_err(|_| None)?
+    .map_err(Some)?;
+    let rest = timeout.saturating_sub(start.elapsed());
+    tokio::time::timeout(rest, hello.into_stream(config))
+        .await
+        .map_err(|_| None)?
+        .map_err(Some)
+}
 
 /// Why a connection lost its handshake slot to a newer one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Evicted {
+pub(crate) enum Evicted {
     /// `max_handshakes` was reached.
     Total,
     /// Its peer's `max_handshakes_per_ip` was reached.
@@ -180,33 +206,46 @@ impl Evicted {
 /// cannot hold the budget. To lock out a client whose handshake completes
 /// promptly, an attacker must open a whole cap's worth of connections within
 /// that handshake's few round trips, instead of a trickle every
-/// `handshake_timeout`. TCP connections and tunnels share the budget.
+/// `handshake_timeout`. On the edge, TCP connections and tunnels share the
+/// budget. The API listener keeps its connections here until their first
+/// request. `T` tags each slot, so an eviction can say how the evicted
+/// connection arrived (the edge's [`Transport`]).
 #[derive(Clone)]
-struct Handshakes {
+pub(crate) struct Handshakes<T = Transport> {
     max: usize,
     max_per_peer: usize,
-    state: Arc<Mutex<Pending>>,
+    state: Arc<Mutex<Pending<T>>>,
 }
 
 /// Open handshakes, oldest first.
-#[derive(Default)]
-struct Pending {
+struct Pending<T> {
     next: u64,
-    open: BTreeMap<u64, Waiting>,
+    open: BTreeMap<u64, Waiting<T>>,
     per_peer: HashMap<PeerKey, usize>,
 }
 
-struct Waiting {
+impl<T> Default for Pending<T> {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            open: BTreeMap::new(),
+            per_peer: HashMap::new(),
+        }
+    }
+}
+
+struct Waiting<T> {
     /// `None` until the client address is known (after the PROXY header).
     peer: Option<PeerKey>,
-    /// The evicted connection is counted under its own transport.
-    transport: Transport,
+    /// Returned on eviction: the edge counts the evicted connection under its
+    /// own transport.
+    tag: T,
     evict: CancellationToken,
 }
 
-impl Pending {
+impl<T> Pending<T> {
     /// Takes `seq` out of the count; `None` when it is already gone.
-    fn remove(&mut self, seq: u64) -> Option<Waiting> {
+    fn remove(&mut self, seq: u64) -> Option<Waiting<T>> {
         let w = self.open.remove(&seq)?;
         if let Some(key) = w.peer
             && let Some(n) = self.per_peer.get_mut(&key)
@@ -222,21 +261,23 @@ impl Pending {
 
 /// One connection's handshake slot, freed on drop. `evicted` fires when a
 /// newer connection takes the slot.
-struct HandshakeSlot {
-    state: Arc<Mutex<Pending>>,
+pub(crate) struct HandshakeSlot<T = Transport> {
+    state: Arc<Mutex<Pending<T>>>,
     seq: u64,
-    evicted: CancellationToken,
+    pub(crate) evicted: CancellationToken,
 }
 
-impl Drop for HandshakeSlot {
+impl<T> Drop for HandshakeSlot<T> {
     fn drop(&mut self) {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         s.remove(self.seq);
     }
 }
 
-impl Handshakes {
-    fn new(max: usize, max_per_peer: usize) -> Self {
+impl<T: Copy> Handshakes<T> {
+    /// At most `max` (at least 1) slots in all and `max_per_peer` per
+    /// [`PeerKey`] (0: no per-peer cap).
+    pub(crate) fn new(max: usize, max_per_peer: usize) -> Self {
         Self {
             max: max.max(1),
             max_per_peer,
@@ -244,13 +285,13 @@ impl Handshakes {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Pending> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Pending<T>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A slot for a new connection. With `max` already open, the oldest is
-    /// evicted, and the result says so and how it arrived.
-    fn take(&self, transport: Transport) -> (HandshakeSlot, Option<(Evicted, Transport)>) {
+    /// evicted, and the result says so and with which tag.
+    pub(crate) fn take(&self, tag: T) -> (HandshakeSlot<T>, Option<(Evicted, T)>) {
         let mut s = self.lock();
         let mut evicted = None;
         if s.open.len() >= self.max
@@ -258,7 +299,7 @@ impl Handshakes {
             && let Some(w) = s.remove(seq)
         {
             w.evict.cancel();
-            evicted = Some((Evicted::Total, w.transport));
+            evicted = Some((Evicted::Total, w.tag));
         }
         let seq = s.next;
         s.next += 1;
@@ -267,7 +308,7 @@ impl Handshakes {
             seq,
             Waiting {
                 peer: None,
-                transport,
+                tag,
                 evict: evict.clone(),
             },
         );
@@ -281,8 +322,8 @@ impl Handshakes {
 
     /// Counts `slot` against the cap of `ip`'s [`PeerKey`]. When that peer
     /// already holds `max_per_peer`, its oldest is evicted, and the result
-    /// says so and how it arrived.
-    fn assign(&self, slot: &HandshakeSlot, ip: IpAddr) -> Option<(Evicted, Transport)> {
+    /// says so and with which tag.
+    pub(crate) fn assign(&self, slot: &HandshakeSlot<T>, ip: IpAddr) -> Option<(Evicted, T)> {
         if self.max_per_peer == 0 {
             return None;
         }
@@ -301,7 +342,7 @@ impl Handshakes {
             && let Some(w) = s.remove(seq)
         {
             w.evict.cancel();
-            evicted = Some((Evicted::Peer, w.transport));
+            evicted = Some((Evicted::Peer, w.tag));
         }
         if let Some(w) = s.open.get_mut(&slot.seq) {
             w.peer = Some(key);
@@ -759,20 +800,8 @@ async fn establish(
 ) -> Option<(TlsStream<BoxIo>, AllocationId, OwnedSemaphorePermit)> {
     let options = &shared.options;
     let start = Instant::now();
-    let hello = tokio::time::timeout(
-        CLIENT_HELLO_TIMEOUT.min(options.handshake_timeout),
-        LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io),
-    );
-    let handshake = async {
-        let hello = hello.await.map_err(|_| None)?.map_err(Some)?;
-        let rest = options.handshake_timeout.saturating_sub(start.elapsed());
-        let config = Arc::clone(tls.server_for(transport));
-        tokio::time::timeout(rest, hello.into_stream(config))
-            .await
-            .map_err(|_| None)?
-            .map_err(Some)
-    };
-    let stream = match handshake.await {
+    let config = Arc::clone(tls.server_for(transport));
+    let stream = match accept_tls(io, config, options.handshake_timeout).await {
         Ok(s) => s,
         Err(Some(e)) => {
             if !counted_by_verifier(&e) {

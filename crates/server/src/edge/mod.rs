@@ -40,6 +40,7 @@ pub use listener::{
     Arrival, EdgeClosed, ListenerOptions, PeerKey, PeerSlot, PerPeer, Serve, TunnelDoor,
     TunnelQueue, serve, serve_with_proxy, serve_with_tunnels, tune_socket, tunnel_channel,
 };
+pub(crate) use listener::{HandshakeSlot, Handshakes, accept_tls};
 pub use metrics::{Direction, EdgeMetrics, Revocation, Transport};
 pub use pods::{PodView, revocation};
 pub use proxy::{End, ProxyHandler, ProxyOptions, pump};
