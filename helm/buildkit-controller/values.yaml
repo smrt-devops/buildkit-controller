@@ -1,23 +1,24 @@
 # buildkit-controller. edge.serverName is required, and gateway.api.parentRefs (or gateway.parentRefs)
 # unless service.type is LoadBalancer or gateway.enabled is false.
 
+# The controller image. The cache registry runs the same image.
 image:
-  repository: ghcr.io/smrt-devops/buildkit-controller
+  repository: ghcr.io/smrt-devops/buildkit-controller   # set a mirror here for an air-gapped install
   tag: ""            # defaults to .Chart.AppVersion; "0.5.0@sha256:<digest>" pins the digest
-  pullPolicy: IfNotPresent
-imagePullSecrets: []
-nameOverride: ""
-fullnameOverride: ""
+  pullPolicy: IfNotPresent   # for the controller and registry pods
+imagePullSecrets: []   # pull Secrets for the controller and registry pods; worker pods take theirs from the pool template
+nameOverride: ""       # replaces "buildkit-controller" in object names; the release name is never part of them
+fullnameOverride: ""   # the full object name prefix; set it to run two releases in one namespace
 
-replicaCount: 2
+replicaCount: 2      # controller replicas; one leads, every replica serves the API and the edge
 autoscaling:         # HPA on CPU; off by default
-  enabled: false
-  minReplicas: 2
-  maxReplicas: 4
-  targetCPUUtilizationPercentage: 80
+  enabled: false     # true replaces replicaCount with an HPA
+  minReplicas: 2     # also the replica count the PodDisruptionBudget compares with minAvailable
+  maxReplicas: 4     # upper bound of the HPA
+  targetCPUUtilizationPercentage: 80   # average CPU, as a percentage of resources.requests.cpu
 podDisruptionBudget:
-  enabled: true
-  minAvailable: 1
+  enabled: true      # rendered only while the replica count is above minAvailable
+  minAvailable: 1    # replicas a voluntary disruption, such as a node drain, must leave running
 
 # Memory limit = baseline + edge.maxConnections x 460 KiB + edge.maxHandshakes x 280 KiB.
 # The baseline of an idle replica is about 14 MiB. An established tunnelled connection costs about
@@ -28,11 +29,14 @@ podDisruptionBudget:
 # so 1536Mi leaves about 344 MiB of margin. To lower the limit, lower edge.maxConnections or
 # edge.maxHandshakes; to raise either, raise the limit together with it.
 resources:
-  requests: {cpu: 100m, memory: 128Mi}
-  limits: {memory: 1536Mi}
+  requests:
+    cpu: 100m        # per controller replica; autoscaling targets a percentage of it
+    memory: 128Mi    # per controller replica
+  limits:
+    memory: 1536Mi   # sized by the formula above
 
-logLevel: info
-logFormat: json
+logLevel: info       # LOG_LEVEL of the controller and registry: a level or a filter such as buildkit_controller=debug. A change restarts every pod
+logFormat: json      # json or text
 
 # Namespaces whose pools the controller serves, e.g. [ci-builders, team-b-builders].
 # Recommended: list them. Each listed namespace gets a Role for the worker pods, Secrets,
@@ -54,10 +58,10 @@ edge:
   endpoint: ""
   serverName: ""     # required DNS name, in the serving certificate
   allocationDomain: ""   # needs a tcp:// endpoint: a tunnel gives each allocation its own local port
-  extraNames: []
+  extraNames: []     # extra DNS names or IP addresses in the self-issued serving certificate
   tls:
     secretName: ""   # "" = self-issued; else a kubernetes.io/tls Secret in the release namespace
-  handshakeTimeout: 10s
+  handshakeTimeout: 10s      # longest TLS handshake of an edge connection or tunnel
   maxConnections: 2000       # established connections per replica; taken after the handshake
   maxHandshakes: 1024        # connections still in the TLS handshake, per replica
   maxHandshakesPerIp: 32     # in-handshake connections from one client address (IPv4, or IPv6 /64); 0 = no cap.
@@ -69,7 +73,7 @@ edge:
   # gateway's in the per-address caps and the logs. Other sources are served as
   # themselves. See docs/install/exposure.md (PROXY protocol).
   proxyProtocol:
-    enabled: false
+    enabled: false   # true: connections from trustedCIDRs must open with a PROXY v2 header
     # Required when enabled: the gateway pods' addresses as /32s (or a subnet or node
     # range only the gateway uses), e.g. [10.244.3.17/32]. Never the whole pod CIDR:
     # any pod in it could send its own header and pick its address, and pods in it
@@ -81,19 +85,21 @@ api:
   maxConnections: 4096       # open API connections per replica
   maxConnectionsPerIp: 128   # open API connections from one client address; 0 = no cap
   proxyProtocol:             # as edge.proxyProtocol, for the API listener
-    enabled: false
-    trustedCIDRs: []
-    headerTimeout: 5s
+    enabled: false           # true: connections from trustedCIDRs must open with a PROXY v2 header
+    trustedCIDRs: []         # the gateway's source addresses; required when enabled
+    headerTimeout: 5s        # longest wait for the header after accept
 
 auth:
-  # The chart ships no issuers. Example:
-  # - url: https://token.actions.githubusercontent.com
+  # OIDC issuers whose tokens the API accepts. The chart ships none. Example:
+  # - url: https://token.actions.githubusercontent.com   # the token's iss, byte for byte; https
   #   audiences: [buildkit-controller]
-  #   caBundle: ""               # inline PEM, exclusive with caBundleFile / caBundleConfigMap
-  #   caBundleConfigMap: {name: my-ca, key: ca.crt}   # mounted; sets caBundleFile
+  #   jwksUrl: ""                # "" = OIDC discovery; else an https JWKS URL
+  #   caBundle: ""               # inline PEM for the issuer's HTTPS, exclusive with caBundleFile / caBundleConfigMap
+  #   caBundleFile: ""           # path to a PEM file inside the controller pod
+  #   caBundleConfigMap: {name: my-ca, key: ca.crt}   # mounted; sets caBundleFile; key defaults to ca.crt
   oidc: []
   serviceAccount:
-    enabled: true
+    enabled: true    # accept Kubernetes ServiceAccount tokens, checked with TokenReview
     audiences: [buildkit-controller]   # never the API server audience (https://kubernetes.default.svc...)
     maxConcurrentReviews: 32           # TokenReview calls in flight per replica; more callers get 503
     maxReviewsPerIp: 4                 # TokenReview calls in flight per client address; 0 = no cap
@@ -103,7 +109,7 @@ workerNetwork:
   # so add ranges in extraDeniedCIDRs. The link-local, cloud metadata and NAT64 ranges
   # are always left out, whatever this list says.
   deniedCIDRs: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8, 168.63.129.16/32, "fc00::/7", "fe80::/10", "64:ff9b::/96", "64:ff9b:1::/48"]
-  extraDeniedCIDRs: []
+  extraDeniedCIDRs: []   # ranges added to deniedCIDRs, such as another cloud metadata address
   # Pod, service and node ranges of this cluster, both families. IPv6 egress stays
   # closed until an IPv6 range is listed here. Set this: while it holds no range of a
   # family, the controller cannot tell cluster addresses from outside ones, so it refuses
@@ -119,29 +125,35 @@ workerNetwork:
   # a family clusterCIDRs does not cover). Exact lowercase names, no port. Link-local,
   # loopback, metadata and NAT64 local-use addresses stay closed whatever this says.
   permittedHosts: []
+  # Where workers may send DNS (UDP and TCP 53): the pods with podLabels in namespace, and cidrs.
   dns:
-    namespace: kube-system
-    podLabels: {k8s-app: kube-dns}
-    cidrs: []
+    namespace: kube-system   # namespace of the cluster DNS pods
+    # Labels of the cluster DNS pods. Helm merges maps, so set k8s-app: null to drop the default.
+    podLabels:
+      k8s-app: kube-dns      # the label of CoreDNS and kube-dns on most distributions
+    cidrs: []                # DNS addresses outside those pods, such as NodeLocal DNSCache 169.254.20.10/32
 
 shutdown:
   delay: 5s          # unready to listeners closed, so Service endpoints converge first
   # Hard cap on the drain. "" waits for every open edge connection to end on its
-  # own (release, expiry, worker gone), at most 24h5m: the 24h maxTTL cap plus the
-  # 5m allocation cert margin. The termination grace period follows this value.
+  # own (release, expiry, worker gone), at most 24h5m: the 24h maxTTL cap, at which
+  # the allocation certificate ends, plus a 5m margin. The termination grace period follows this value.
   drainTimeout: ""
 
 service:
   # ClusterIP behind a Gateway (the default). LoadBalancer exposes the API and edge
   # ports directly instead and makes gateway.parentRefs optional.
   type: ClusterIP  # ClusterIP | NodePort | LoadBalancer
-  annotations: {}
-  loadBalancerClass: ""
+  annotations: {}            # on the Service, such as cloud load balancer settings
+  loadBalancerClass: ""      # LoadBalancer only; "" = the cluster default
   externalTrafficPolicy: Local   # NodePort/LoadBalancer only; keeps client source IPs, which the per-address caps count; "" = Cluster (SNAT)
   ports:
-    api: 8443
-    edge: 8444
-  nodePorts: {api: null, edge: null}
+    api: 8443                # Service port of the HTTPS API
+    edge: 8444               # Service port of the mTLS edge
+  # NodePort/LoadBalancer only: fixed node ports; null = Kubernetes picks one.
+  nodePorts:
+    api: null      # node port of the API
+    edge: null     # node port of the edge
 
 # Exposure through Gateway API (gateway.networking.k8s.io/v1), the default. The chart
 # renders upstream kinds only, whether or not the cluster serves them yet (a missing
@@ -167,8 +179,8 @@ gateway:
   # each with a sectionName. A ref without sectionName attaches the API HTTPRoute to every
   # HTTP and HTTPS listener that admits it, plain HTTP included (NOTES.txt warns).
   parentRefs: []
-  annotations: {}
-  labels: {}
+  annotations: {}    # added to every Gateway API object the chart renders
+  labels: {}         # added to every Gateway API object the chart renders
   api:
     # terminate: an HTTPRoute; the gateway terminates TLS with its own certificate and
     #   re-encrypts to the controller (BackendTLSPolicy). Clients need no CA when the
@@ -183,8 +195,8 @@ gateway:
     # (empty edge.endpoint) the route /v1/tunnel gets its own rule with both set to 0s,
     # so no gateway cuts a long build; these timeouts keep applying to every other path.
     timeouts:
-      request: 60s
-      backendRequest: 60s
+      request: 60s           # the whole request, client to gateway and back
+      backendRequest: 60s    # one request from the gateway to the controller
     # How the gateway verifies the controller (terminate mode).
     backendTLS:
       hostname: ""                 # name checked in the controller's certificate; "" = edge.serverName
@@ -201,12 +213,18 @@ gateway:
     parentRefs: []
   # Envoy Gateway extras, off by default: a BackendTrafficPolicy per route with TCP
   # keepalive, a connect timeout and, on the HTTPRoute, a stream idle timeout equal to
-  # api.timeouts.request, which holds even when a ClientTrafficPolicy on the Gateway sets
-  # a shorter one. Needs the gateway.envoyproxy.io/v1alpha1 CRDs.
+  # gateway.api.timeouts.request, which holds even when a ClientTrafficPolicy on the Gateway
+  # sets a shorter one. Needs the gateway.envoyproxy.io/v1alpha1 CRDs, visible to Helm: a
+  # render without them (helm template, Argo CD, Flux) leaves the policies out unless it
+  # passes --api-versions gateway.envoyproxy.io/v1alpha1/BackendTrafficPolicy.
   envoy:
-    enabled: false
-    connectTimeout: 10s
-    tcpKeepalive: {idleTime: 30s, interval: 10s, probes: 3}
+    enabled: false           # true renders the BackendTrafficPolicies
+    connectTimeout: 10s      # Envoy's TCP connect timeout to the controller
+    # TCP keepalive from Envoy to the controller.
+    tcpKeepalive:
+      idleTime: 30s          # idle time before the first probe
+      interval: 10s          # time between probes
+      probes: 3              # unanswered probes before Envoy closes the connection
     # true: Envoy sends PROXY protocol v2 to each listener whose api.proxyProtocol or
     # edge.proxyProtocol is enabled, so the controller sees client addresses. Set the
     # trustedCIDRs there to the Envoy pods' addresses (/32s, not the pod CIDR).
@@ -219,20 +237,20 @@ gateway:
 metrics:
   port: 8080          # ops port: /healthz /readyz /metrics (own ClusterIP Service)
   serviceMonitor:
-    enabled: false    # true, or "auto" (only when the CRD exists)
-    interval: 30s
-    labels: {}
+    enabled: false    # true, or "auto" (only when Helm sees the monitoring.coreos.com/v1 CRD)
+    interval: 30s     # scrape interval
+    labels: {}        # extra labels on the ServiceMonitor, for the Prometheus serviceMonitorSelector
 
 serviceAccount:
-  annotations: {}
+  annotations: {}     # annotations on the controller ServiceAccount; the registry has its own in cache.serviceAccount
 
-podAnnotations: {}
-podLabels: {}
-nodeSelector: {}
-tolerations: []
-affinity: {}
-topologySpreadConstraints: []
-priorityClassName: ""
+podAnnotations: {}    # extra annotations on the controller pods
+podLabels: {}         # extra labels on the controller pods
+nodeSelector: {}      # node selector of the controller pods
+tolerations: []       # tolerations of the controller pods
+affinity: {}          # affinity of the controller pods; with this and topologySpreadConstraints empty, a soft per-node anti-affinity spreads them
+topologySpreadConstraints: []   # topology spread constraints of the controller pods
+priorityClassName: ""           # priority class of the controller pods
 
 # In-cluster BuildKitClaims, see docs/ci/in-cluster.md (BuildKitClaim). Every allocation is a
 # claim: the claim CRD is always installed, and the API's claims live in the release namespace.
@@ -243,7 +261,7 @@ priorityClassName: ""
 # Never the release namespace: the API's claims live there, the leader trusts their owner and
 # cache fields, and only cluster admins may create claims there.
 claims:
-  namespaces: []
+  namespaces: []      # namespaces whose BuildKitClaims the controller serves; [] = API claims only
 
 # One BuildKitPool per item: {name, namespace, spec}; the chart copies spec unchanged.
 # namespace defaults to the only entry of watchNamespaces, must be one of them when
@@ -258,13 +276,14 @@ claims:
 pools: []
 
 
-# The built-in build cache: a registry that only worker pods reach, over mTLS with the
-# internal CA. Allocations name it in their --cache-to and --cache-from flags; callers a
-# pool's spec.workers.cache.writers rules do not trust (fork pull requests, by default)
-# get --cache-from only. One replica with one volume or one store: while it restarts, builds run
-# uncached. false: no registry, and allocations carry no cache flags.
+# The built-in build cache: a registry that serves workers over mTLS with the internal CA.
+# Its NetworkPolicy admits worker pods on port 5000 (defence in depth: mTLS is the boundary)
+# and any source on the metrics port. Allocations name it in their --cache-to and
+# --cache-from flags; callers a pool's spec.workers.cache.writers rules do not trust (fork
+# pull requests, by default) write only a cache of their own branch. One replica with one
+# volume or one store: while it restarts, builds run uncached.
 cache:
-  enabled: true
+  enabled: true      # false: no registry, and allocations carry no cache flags
   # maxSize: all caches together. Garbage collection (at start-up and every gcInterval) evicts
   # the oldest manifests above it. Between collections a push that would take stored and
   # uploading bytes past maxSize plus maxUploadSize gets 429 until the next collection.
@@ -272,33 +291,36 @@ cache:
   poolMaxSize: 10Gi      # a pool without spec.workers.cache.maxSize
   maxBlobSize: 5Gi       # larger layers are refused
   maxUploadSize: 10Gi    # uploads in progress, together
-  gcInterval: 10m
-  # Needs room for maxSize plus maxUploadSize, and some headroom. "" storageClass = the
-  # cluster default.
+  gcInterval: 10m        # time between garbage collections
+  # The registry volume, used only while store.url is empty.
   persistence:
-    size: 60Gi
-    storageClass: ""
+    size: 60Gi           # needs room for maxSize plus maxUploadSize, and some headroom
+    storageClass: ""     # "" = the cluster default StorageClass
   # An object store instead of the volume. "" keeps the volume. With a URL (s3://bucket/prefix,
   # gs://bucket/prefix, az://container/prefix) the StatefulSet has no volume and persistence is
   # ignored. Credentials come from the platform or from a Secret. IRSA uses the annotation in
   # cache.serviceAccount.annotations (the registry ServiceAccount); Pod Identity uses an
   # association and no annotation; Azure workload identity also needs cache.podLabels.
   store:
-    url: ""
+    url: ""              # "" = the volume; else s3://, gs:// or az:// with bucket (or container) and prefix
     # Provider settings, one registry variable BUILDKIT_CACHE_STORE_OPT_<key> each, such as
     # region or endpoint. A key the provider does not know stops the registry at start-up.
     options: {}
     # A Secret in the release namespace whose keys join the options (same key space).
     secretName: ""
-  # Annotations on the registry ServiceAccount, such as a workload-identity role.
+  # The registry ServiceAccount.
   serviceAccount:
-    annotations: {}
+    annotations: {}      # such as eks.amazonaws.com/role-arn for IRSA, or a GKE or Azure workload-identity annotation
+  # The registry pod.
   resources:
-    requests: {cpu: 100m, memory: 128Mi}
-    limits: {memory: 512Mi}
+    requests:
+      cpu: 100m          # registry CPU request
+      memory: 128Mi      # registry memory request
+    limits:
+      memory: 512Mi      # registry memory limit
   # Extra labels on the registry pod, for policy selectors and tooling.
   podLabels: {}
-  podAnnotations: {}
-  nodeSelector: {}
-  tolerations: []
-  affinity: {}
+  podAnnotations: {}     # extra annotations on the registry pod
+  nodeSelector: {}       # node selector of the registry pod
+  tolerations: []        # tolerations of the registry pod
+  affinity: {}           # affinity of the registry pod
