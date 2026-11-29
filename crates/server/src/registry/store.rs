@@ -1264,7 +1264,7 @@ impl Store {
     /// between rounds leaves only what the next open cleans.
     fn apply(&self, budgets: &dyn Budgets, grace: Duration) -> (GcReport, [Vec<Path>; 3]) {
         let mut idx = self.index();
-        let plan = gc::plan(&idx, budgets, now_secs(), grace.as_secs());
+        let plan = gc::plan(&idx, budgets, now_secs(), grace.as_secs(), gc::ENTRY_COST);
         let mut report = GcReport::default();
         let [mut repo_keys, mut markers, mut data] = [Vec::new(), Vec::new(), Vec::new()];
         for (name, d, reason) in &plan.evict {
@@ -1658,6 +1658,57 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// Tags and tiny manifests cost almost no blob bytes, so a pool could
+    /// hold any number of them. Each entry is charged [`gc::ENTRY_COST`],
+    /// and a collection keeps only as many as the budget pays for.
+    #[tokio::test]
+    async fn tags_and_tiny_manifests_count_against_the_budget() {
+        let store = Store::open(Arc::new(InMemory::new()), LIMITS, Parts::Buffered)
+            .await
+            .unwrap();
+        let index = Bytes::from_static(
+            br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#,
+        );
+        for i in 0..100 {
+            let tag = Reference::Tag(format!("t{i}"));
+            store
+                .put_manifest("ns/p/app", None, &tag, None, index.clone())
+                .await
+                .unwrap();
+        }
+        for i in 0..50 {
+            let body = format!(r#"{{"mediaType":"x/y","n":{i}}}"#);
+            let tag = Reference::Tag(format!("m{i}"));
+            store
+                .put_manifest("ns/p/app", None, &tag, None, Bytes::from(body))
+                .await
+                .unwrap();
+        }
+        let budget = 20 * gc::ENTRY_COST;
+        let entries = |store: &Store| {
+            let idx = store.index();
+            idx.repos
+                .values()
+                .map(|r| {
+                    let manifests: usize = r.manifests.values().map(|m| 1 + m.refs.len()).sum();
+                    r.links.len() + r.tags.len() + manifests
+                })
+                .sum::<usize>() as u64
+        };
+        assert!(entries(&store) * gc::ENTRY_COST > budget);
+        let b = gc::FixedBudgets {
+            pool: budget,
+            total: u64::MAX,
+        };
+        store.gc(&b, Duration::ZERO).await;
+        let kept = entries(&store);
+        assert!(
+            kept > 0 && kept * gc::ENTRY_COST + store.stats().bytes <= budget,
+            "{kept}"
+        );
+        assert_eq!(store.keys(), store.listed().await);
     }
 
     /// Expiry can end an upload after a request has looked it up and before
