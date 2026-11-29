@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use buildkit_controller_api::claim::BuildKitClaim;
 use buildkit_controller_api::v1alpha1::BuildKitPool;
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures::{Stream, stream};
@@ -35,7 +36,8 @@ use crate::render::LABEL_POOL;
 use crate::runtime::AppContext;
 use crate::runtime::hooks::LeaderWork;
 use crate::runtime::leader::BoxFut;
-use crate::runtime::stores::{ClaimEvent, NamespaceReport, PodEvent, tolerant_watch};
+use crate::runtime::metrics::Metrics;
+use crate::runtime::stores::{ClaimEvent, NamespaceReport, PodEvent, Unlisted, pool_watch};
 
 /// `(namespace, name)` of a pool.
 pub type PoolKey = (String, String);
@@ -185,6 +187,8 @@ struct Term {
     guard: CaGuard,
     settings: Settings,
     pools: Store<BuildKitPool>,
+    /// Namespaces the Pool watch gave up on.
+    pools_unlisted: Unlisted,
     ca: Mutex<CaView>,
     memory: Mutex<HashMap<PoolKey, PoolMemory>>,
     metrics: ReconcileMetrics,
@@ -207,34 +211,15 @@ async fn run_term(
     info!("reconciler started");
     let _gauges = TermGauges(metrics.clone());
     let client: Client = ctx.client();
-    // The leader's own Pool watch. A pass reads the pool from it. A namespace
-    // that cannot be listed is left out after a while rather than holding
-    // every pool: a pool missing from the store is only forgotten, never acted on.
-    let (pools, writer) = reflector::store();
-    let pool_triggers = {
-        let ctx = ctx.clone();
-        reflector::reflector(
-            writer,
-            tolerant_watch(
-                client.clone(),
-                ctx.config().watched_namespaces(),
-                &watcher::Config::default(),
-                pools.clone(),
-                NamespaceReport::log("controller"),
-            ),
-        )
-        .filter_map(move |ev| {
-            let t = match ev {
-                Ok(ev) => pool_trigger(&ev),
-                Err(e) => {
-                    warn!(error = %e, "pool watch error");
-                    ctx.metrics().watch_error("controller");
-                    None
-                }
-            };
-            std::future::ready(t)
-        })
-    };
+    let report = NamespaceReport::log("controller");
+    let pools_unlisted = report.unlisted_namespaces();
+    let (pools, pool_triggers) = leader_pools(
+        &client,
+        ctx.config().watched_namespaces(),
+        ctx.namespace(),
+        report,
+        Arc::clone(ctx.metrics()),
+    );
     let pod_triggers = stream::unfold(ctx.pod_events(), |mut sub| async move {
         let ev = sub.recv().await?;
         let t = match &ev {
@@ -268,6 +253,7 @@ async fn run_term(
         guard: CaGuard::default(),
         settings: settings(&ctx),
         pools: pools.clone(),
+        pools_unlisted,
         ca: Mutex::new(CaView {
             epoch: 0,
             secret: ca_rx.borrow_and_update().secret.clone(),
@@ -312,6 +298,38 @@ async fn run_term(
         () = side => {}
     }
     info!("reconciler stopped: watches ended");
+}
+
+/// The leader's own Pool watch of `namespaces`, the store a pass reads the
+/// pool from, and its pass triggers. Like the shared Pool store, it leaves out
+/// the controller's namespace `own` ([`pool_watch`]). A namespace that cannot
+/// be listed is given up after a while rather than holding every pool. Its
+/// pools stay in the store as last listed, and `report` records it, so that
+/// passes leave them alone ([`pool_of`]).
+fn leader_pools(
+    client: &Client,
+    namespaces: &[String],
+    own: &str,
+    report: NamespaceReport,
+    metrics: Arc<Metrics>,
+) -> (
+    Store<BuildKitPool>,
+    impl Stream<Item = Trigger> + Send + 'static,
+) {
+    let (pools, writer) = reflector::store();
+    let events = pool_watch(client, namespaces, Some(own), pools.clone(), report);
+    let triggers = reflector::reflector(writer, events).filter_map(move |ev| {
+        let t = match ev {
+            Ok(ev) => pool_trigger(&ev),
+            Err(e) => {
+                warn!(error = %e, "pool watch error");
+                metrics.watch_error("controller");
+                None
+            }
+        };
+        std::future::ready(t)
+    });
+    (pools, triggers)
 }
 
 /// Every [`RESOLVE_EVERY`], resolves the `allowHosts` names of every pool in
@@ -389,15 +407,10 @@ async fn pass_once(term: &Term, key: &PoolKey) -> Option<Duration> {
     if *key == ca_key() {
         return ca_pass_once(term).await;
     }
-    let Some(pool) = term
-        .pools
-        .state()
-        .into_iter()
-        .find(|p| p.namespace().as_deref() == Some(key.0.as_str()) && p.name_any() == key.1)
-    else {
+    let Some(pool) = pool_of(term.pools.state(), key, &term.pools_unlisted) else {
         lock(&term.memory).remove(key);
         term.metrics.forget(&key.0, &key.1);
-        debug!(namespace = %key.0, pool = %key.1, "pool gone");
+        debug!(namespace = %key.0, pool = %key.1, "pool gone or its namespace unlisted");
         return None;
     };
     let span = info_span!("reconcile", namespace = %key.0, pool = %key.1);
@@ -410,9 +423,8 @@ async fn pass_once(term: &Term, key: &PoolKey) -> Option<Duration> {
         let mut mem = lock(&term.memory).remove(key).unwrap_or_default();
         let ca = lock(&term.ca).clone();
         let pods = term.ctx.pods().state();
-        let waiting = claims::queues(&term.ctx.claims().state(), &term.served)
-            .get(key)
-            .map_or(0, |q| i32::try_from(q.len()).unwrap_or(i32::MAX));
+        let claims = term.ctx.claims_unlisted().listed(term.ctx.claims().state());
+        let waiting = waiting(&claims, &term.served, key);
         // Boxed: the pass future (pod spawns and Secret writes) is too large for the stack.
         let out = Box::pin(pass::run(
             &term.ops,
@@ -456,6 +468,27 @@ async fn pass_once(term: &Term, key: &PoolKey) -> Option<Duration> {
     }
     .instrument(span)
     .await
+}
+
+/// The pool a pass of `key` acts on. A pool of a namespace the Pool watch gave
+/// up on is as last listed and may be gone, so the pass leaves it alone, as it
+/// does a pool gone from the store.
+fn pool_of(
+    pools: Vec<Arc<BuildKitPool>>,
+    key: &PoolKey,
+    unlisted: &Unlisted,
+) -> Option<Arc<BuildKitPool>> {
+    unlisted
+        .listed(pools)
+        .into_iter()
+        .find(|p| p.namespace().as_deref() == Some(key.0.as_str()) && p.name_any() == key.1)
+}
+
+/// How many `claims` of served namespaces wait for pool `key`.
+fn waiting(claims: &[Arc<BuildKitClaim>], served: &HashSet<String>, key: &PoolKey) -> i32 {
+    claims::queues(claims, served)
+        .get(key)
+        .map_or(0, |q| i32::try_from(q.len()).unwrap_or(i32::MAX))
 }
 
 /// The scheduler key of the pool-independent CA pass; no pool has an empty
@@ -531,7 +564,117 @@ pub(super) fn all_keys<'a>(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::Mutex;
+
+    use bytes::Bytes;
+    use hyper::{Request, Response};
+    use kube::client::Body;
+    use serde_json::json;
+
     use super::*;
+    use crate::render::fixtures;
+
+    /// A pool of a namespace the leader's Pool watch gave up on stays in its
+    /// store as last listed, maybe deleted since. A pass leaves it alone, as
+    /// it does a pool gone from the store, so it gets no pods.
+    #[test]
+    fn a_pass_leaves_out_pools_of_an_unlisted_namespace() {
+        let pool = |ns: &str| {
+            let mut p = fixtures::pool("p", json!({})).unwrap();
+            p.metadata.namespace = Some(ns.into());
+            Arc::new(p)
+        };
+        let pools = vec![pool("a"), pool("b")];
+        let key = |ns: &str| (ns.to_owned(), "p".to_owned());
+        let b: Unlisted = ["b"].into_iter().collect();
+        assert!(pool_of(pools.clone(), &key("a"), &b).is_some());
+        assert!(pool_of(pools.clone(), &key("b"), &b).is_none());
+        assert!(pool_of(pools, &key("b"), &Unlisted::default()).is_some());
+    }
+
+    /// The claims of an unlisted claim namespace keep no workers warm.
+    #[test]
+    fn claims_of_an_unlisted_namespace_are_not_waiting() {
+        let claim = |ns: &str, name: &str| {
+            let spec =
+                serde_json::from_value(json!({"poolRef": {"namespace": "pools", "name": "p"}}))
+                    .unwrap();
+            let mut c = BuildKitClaim::new(name, spec);
+            c.metadata.namespace = Some(ns.into());
+            c.metadata.uid = Some(format!("uid-{ns}-{name}"));
+            // Admitted: the leader marked it waiting.
+            c.status = Some(serde_json::from_value(json!({"phase": "Pending"})).unwrap());
+            Arc::new(c)
+        };
+        let claims = vec![claim("a", "x"), claim("b", "y"), claim("b", "z")];
+        let served: HashSet<String> = ["a", "b"].into_iter().map(str::to_owned).collect();
+        let key = ("pools".to_owned(), "p".to_owned());
+        assert_eq!(waiting(&claims, &served, &key), 3);
+        let b: Unlisted = ["b"].into_iter().collect();
+        assert_eq!(waiting(&b.listed(claims), &served, &key), 1);
+    }
+
+    /// A pool in the controller's namespace never reaches the leader's store,
+    /// so no pass acts on it and it gets no pods. The fake API server applies
+    /// a `metadata.namespace!=` field selector the way a real one does.
+    #[tokio::test]
+    async fn the_leader_leaves_out_pools_in_the_controller_namespace() {
+        let pool = |ns: &str| {
+            let mut p = fixtures::pool("p", json!({})).unwrap();
+            p.metadata.namespace = Some(ns.into());
+            serde_json::to_value(p).unwrap()
+        };
+        let queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&queries);
+        let svc = tower::service_fn(move |req: Request<Body>| {
+            let q = req
+                .uri()
+                .query()
+                .unwrap_or_default()
+                .replace("%21", "!")
+                .replace("%3D", "=");
+            seen.lock().unwrap().push(q.clone());
+            let body = if q.contains("watch=true") {
+                String::new()
+            } else {
+                let items: Vec<_> = ["ctl", "team"]
+                    .into_iter()
+                    .filter(|ns| !q.contains(&format!("fieldSelector=metadata.namespace!={ns}")))
+                    .map(pool)
+                    .collect();
+                json!({"apiVersion": "buildkit.smrt-devops.net/v1alpha1", "kind": "BuildKitPoolList",
+                    "metadata": {"resourceVersion": "1"}, "items": items})
+                .to_string()
+            };
+            std::future::ready(Ok::<_, std::convert::Infallible>(
+                Response::builder()
+                    .header("content-type", "application/json")
+                    .body(Body::from(Bytes::from(body)))
+                    .unwrap(),
+            ))
+        });
+        let client = Client::new(svc, "default");
+        let (pools, triggers) = leader_pools(
+            &client,
+            &[],
+            "ctl",
+            NamespaceReport::log("controller"),
+            Arc::new(Metrics::new()),
+        );
+        let mut triggers = std::pin::pin!(triggers);
+        let first = tokio::time::timeout(Duration::from_secs(10), triggers.next())
+            .await
+            .expect("the first list completes");
+        assert_eq!(first, Some(Trigger::All));
+        let keys = all_keys(&pools.state(), std::iter::empty());
+        assert_eq!(keys, [ca_key(), ("team".into(), "p".into())]);
+        assert!(
+            queries.lock().unwrap()[0].contains("fieldSelector=metadata.namespace!=ctl"),
+            "{queries:?}"
+        );
+    }
 
     #[test]
     fn status_endpoint_is_the_client_endpoint() {

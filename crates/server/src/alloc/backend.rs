@@ -34,6 +34,9 @@ pub enum Write {
     Exists,
     /// 404, or a 409 from a failed uid precondition: the object is gone or replaced.
     Gone,
+    /// 409 from a failed resourceVersion precondition on a status write: the
+    /// object changed since it was read, and nothing was written.
+    Stale,
     /// Timeout, transport error, 5xx, 408 or 429: the write may or may not have landed.
     Unknown,
     /// Refused for good (another 4xx), with the server's reason.
@@ -81,7 +84,7 @@ pub trait Backend: Send + Sync + 'static {
         annotations: BTreeMap<String, String>,
     ) -> BoxFuture<'static, Write>;
     /// Merge-patch a claim's status, if the claim is still at `resource_version`
-    /// (a 409 otherwise, which is [`Write::Gone`]).
+    /// (a 409 otherwise, which is [`Write::Stale`]).
     fn patch_claim_status(
         &self,
         ns: &str,
@@ -138,6 +141,17 @@ pub(super) fn write_of(r: Result<kube::Error, tokio::time::error::Elapsed>) -> W
     }
 }
 
+/// A failed status write. It is preconditioned on the resourceVersion, so a
+/// 409 means the claim changed since it was read, not that it is gone.
+pub(super) fn status_write_of(r: Result<kube::Error, tokio::time::error::Elapsed>) -> Write {
+    if let Ok(kube::Error::Api(s)) = &r
+        && s.code == 409
+    {
+        return Write::Stale;
+    }
+    write_of(r)
+}
+
 /// A failed JSON patch: a failed `test` is a 422.
 fn patch_of(r: Result<kube::Error, tokio::time::error::Elapsed>) -> PatchOutcome {
     if let Ok(kube::Error::Api(s)) = &r
@@ -146,7 +160,7 @@ fn patch_of(r: Result<kube::Error, tokio::time::error::Elapsed>) -> PatchOutcome
         return PatchOutcome::Lost;
     }
     match write_of(r) {
-        Write::Done | Write::Exists | Write::Gone => PatchOutcome::Lost,
+        Write::Done | Write::Exists | Write::Gone | Write::Stale => PatchOutcome::Lost,
         Write::Unknown => PatchOutcome::Unknown,
         Write::Refused(m) => PatchOutcome::Failed(m),
     }
@@ -271,7 +285,13 @@ impl Backend for KubeBackend {
         let (api, name, t) = (self.api::<BuildKitClaim>(ns), name.to_owned(), self.timeout);
         let body = Patch::Merge(status_patch(resource_version, status));
         Box::pin(async move {
-            written(done(t, api.patch_status(&name, &PatchParams::default(), &body)).await)
+            match tokio::time::timeout(t, api.patch_status(&name, &PatchParams::default(), &body))
+                .await
+            {
+                Ok(Ok(_)) => Write::Done,
+                Ok(Err(e)) => status_write_of(Ok(e)),
+                Err(e) => status_write_of(Err(e)),
+            }
         })
     }
 
@@ -330,7 +350,27 @@ mod tests {
     use buildkit_controller_api::claim::{BuildKitClaimStatus, ClaimPhase};
     use serde_json::json;
 
-    use super::status_patch;
+    use super::{Write, status_patch, status_write_of, write_of};
+
+    fn api(code: u16, reason: &str) -> kube::Error {
+        let s: kube::core::Status =
+            serde_json::from_value(json!({"code": code, "reason": reason})).unwrap();
+        kube::Error::Api(Box::new(s))
+    }
+
+    /// A status write carries the resourceVersion it read, so its 409 is a
+    /// claim that changed, not one that is gone. A uid precondition's 409
+    /// (annotate, delete) still means the claim was replaced.
+    #[test]
+    fn a_status_write_conflict_is_stale_not_gone() {
+        assert_eq!(status_write_of(Ok(api(409, "Conflict"))), Write::Stale);
+        assert_eq!(status_write_of(Ok(api(404, "NotFound"))), Write::Gone);
+        assert_eq!(
+            status_write_of(Ok(api(503, "ServiceUnavailable"))),
+            Write::Unknown
+        );
+        assert_eq!(write_of(Ok(api(409, "Conflict"))), Write::Gone);
+    }
 
     /// An ended claim's status drops `secretName`: the write must say so, or
     /// the merge keeps the name of the Secret `end()` just deleted. Every

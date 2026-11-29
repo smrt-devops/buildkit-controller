@@ -138,7 +138,7 @@ impl Component for Allocator {
             let (backend, certs) = shared.sources(&ctx)?;
             let c = ctx.config();
             let namespace = ctx.namespace().to_owned();
-            let binder = Arc::new(Binder::new(
+            let binder = Binder::new(
                 backend,
                 (ctx.pools(), ctx.pods(), ctx.claims()),
                 certs,
@@ -153,7 +153,8 @@ impl Component for Allocator {
                     registry_host: (!c.registry.host.is_empty()).then(|| c.registry.host.clone()),
                 },
                 shared.metrics(&ctx),
-            ));
+            );
+            let binder = Arc::new(binder.with_unlisted(ctx.claims_unlisted()));
             let metrics = ClaimMetrics::default();
             metrics.register(ctx.metrics());
             let work: Arc<dyn LeaderWork> = Arc::new(Term {
@@ -564,7 +565,8 @@ async fn write_status(
     let rv = c.metadata.resource_version.as_deref().unwrap_or_default();
     match b.backend().patch_claim_status(ns, name, rv, s).await {
         Write::Done => true,
-        Write::Gone => false,
+        // Gone, or changed since it was read: the next tidy pass decides again.
+        Write::Gone | Write::Stale => false,
         w => {
             warn!(namespace = ns, claim = name, outcome = ?w, "writing claim status");
             false

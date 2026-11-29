@@ -435,8 +435,9 @@ async fn a_refused_secret_create_deletes_the_pod_at_once() {
     .await;
     // A Secret of the same name planted by someone else would let the pod
     // start, so it is deleted (uid-preconditioned, grace 0) in the same pass,
-    // and the failure counts toward the create backoff.
-    assert_eq!(r.created.len(), 1);
+    // and the failure counts toward the create backoff. It is not reported
+    // as created, so the next passes do not count it as a starting pod.
+    assert!(r.created.is_empty());
     assert!(matches!(r.creates[0].result, CreateResult::Failed { .. }));
     assert_eq!(
         fake.calls_n(),

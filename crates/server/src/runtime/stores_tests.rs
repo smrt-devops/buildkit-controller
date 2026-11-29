@@ -428,6 +428,7 @@ struct Tolerant {
     b: Vec<mpsc::UnboundedSender<Item>>,
     readiness: Arc<Readiness>,
     metrics: Arc<Metrics>,
+    unlisted: Unlisted,
 }
 
 fn tolerant(n: usize) -> Tolerant {
@@ -440,11 +441,13 @@ fn tolerant(n: usize) -> Tolerant {
     ]);
     let readiness = Arc::new(Readiness::default());
     let metrics = Arc::new(Metrics::new());
+    let report = NamespaceReport::full("pod", Arc::clone(&metrics), Arc::clone(&readiness));
+    let unlisted = report.unlisted_namespaces();
     let merged = merge_tolerant(
         tagged.boxed(),
         vec!["a".into(), "b".into()],
         store.clone(),
-        NamespaceReport::full("pod", Arc::clone(&metrics), Arc::clone(&readiness)),
+        report,
     );
     let flag = readiness.register("pod_store");
     tokio::spawn(drive(writer, merged, flag, |_| {}, |_| {}));
@@ -454,6 +457,7 @@ fn tolerant(n: usize) -> Tolerant {
         b,
         readiness,
         metrics,
+        unlisted,
     }
 }
 
@@ -485,6 +489,8 @@ async fn a_namespace_that_never_lists_is_given_up_and_the_others_are_served() {
     assert_eq!(keys(&t.store), ["a/p1"]);
     assert_eq!(t.readiness.degraded(), ["pod_store/b"]);
     assert!(unlisted_gauge(&t.metrics, "b"));
+    // Readers of the store are told: b's objects are as last listed.
+    assert_eq!(t.unlisted.names(), HashSet::from(["b".to_owned()]));
     // The errors of b no longer count against readiness.
     at(t0, GIVE_UP_AFTER + STALE_AFTER * 3).await;
     assert!(t.readiness.failing().is_empty());
@@ -504,6 +510,7 @@ async fn a_namespace_given_up_is_merged_back_when_it_lists() {
     assert_eq!(keys(&t.store), ["a/p1", "b/q1"]);
     assert!(t.readiness.degraded().is_empty());
     assert!(!unlisted_gauge(&t.metrics, "b"));
+    assert!(t.unlisted.names().is_empty());
     assert!(t.readiness.failing().is_empty());
 }
 
@@ -782,4 +789,19 @@ async fn a_namespace_listed_again_is_unmarked_only_after_its_objects_are_stored(
         !early.load(std::sync::atomic::Ordering::SeqCst),
         "b was unmarked before its objects were stored"
     );
+}
+
+/// What a given-up namespace leaves in a store is left out by readers.
+#[test]
+fn listed_leaves_out_the_objects_of_unlisted_namespaces() {
+    let pods = vec![Arc::new(pod_in("a", "p1")), Arc::new(pod_in("b", "q1"))];
+    assert_eq!(Unlisted::default().listed(pods.clone()).len(), 2);
+    let b: Unlisted = ["b"].into_iter().collect();
+    assert!(b.contains("b") && !b.contains("a"));
+    let left: Vec<_> = b
+        .listed(pods)
+        .iter()
+        .map(|p| p.metadata.name.clone().unwrap())
+        .collect();
+    assert_eq!(left, ["p1"]);
 }

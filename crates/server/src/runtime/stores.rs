@@ -10,7 +10,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fmt::Debug;
 use std::future::Future;
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::stream::{self, BoxStream};
@@ -316,6 +316,8 @@ pub struct Stores {
     pub claims: Store<BuildKitClaim>,
     /// Claim event broadcast.
     pub claim_events: broadcast::Sender<ClaimEvent>,
+    /// The claim namespaces the claim watch gave up on.
+    pub claims_unlisted: Unlisted,
     /// CA Secret watch.
     pub ca_secret: watch::Receiver<SecretState>,
     /// User serving Secret watch (always `init_done` with no secret when none is configured).
@@ -411,10 +413,69 @@ where
 /// readiness; the restart backoff fits five relists in it.
 pub const GIVE_UP_AFTER: Duration = Duration::from_secs(30);
 
+/// The namespaces a [`tolerant_watch`] has given up on. Their objects stay in
+/// its store as last listed, so whatever acts on that store leaves them out.
+#[derive(Clone, Debug, Default)]
+pub struct Unlisted(Arc<Mutex<HashSet<String>>>);
+
+impl Unlisted {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The namespaces given up now.
+    #[must_use]
+    pub fn names(&self) -> HashSet<String> {
+        self.lock().clone()
+    }
+
+    /// Whether namespace `ns` is given up now.
+    #[must_use]
+    pub fn contains(&self, ns: &str) -> bool {
+        self.lock().contains(ns)
+    }
+
+    /// `objs` without those of a namespace given up now.
+    #[must_use]
+    pub fn listed<K: Resource>(&self, mut objs: Vec<Arc<K>>) -> Vec<Arc<K>> {
+        let names = self.lock();
+        if !names.is_empty() {
+            objs.retain(|o| {
+                !o.meta()
+                    .namespace
+                    .as_ref()
+                    .is_some_and(|n| names.contains(n))
+            });
+        }
+        objs
+    }
+
+    fn set(&self, ns: &str, unlisted: bool) {
+        let mut names = self.lock();
+        if unlisted {
+            names.insert(ns.to_owned());
+        } else {
+            names.remove(ns);
+        }
+    }
+}
+
+#[cfg(test)]
+impl<S: Into<String>> FromIterator<S> for Unlisted {
+    fn from_iter<I: IntoIterator<Item = S>>(names: I) -> Self {
+        let u = Self::default();
+        for n in names {
+            u.set(&n.into(), true);
+        }
+        u
+    }
+}
+
 /// Where a [`tolerant_watch`] reports a namespace it gave up on, and its return.
 #[derive(Clone)]
 pub struct NamespaceReport {
     kind: &'static str,
+    unlisted: Unlisted,
     metrics: Option<Arc<Metrics>>,
     readiness: Option<Arc<Readiness>>,
 }
@@ -425,6 +486,7 @@ impl NamespaceReport {
     pub fn log(kind: &'static str) -> Self {
         Self {
             kind,
+            unlisted: Unlisted::default(),
             metrics: None,
             readiness: None,
         }
@@ -436,12 +498,20 @@ impl NamespaceReport {
     pub fn full(kind: &'static str, metrics: Arc<Metrics>, readiness: Arc<Readiness>) -> Self {
         Self {
             kind,
+            unlisted: Unlisted::default(),
             metrics: Some(metrics),
             readiness: Some(readiness),
         }
     }
 
+    /// The namespaces this watch has given up on, kept current.
+    #[must_use]
+    pub fn unlisted_namespaces(&self) -> Unlisted {
+        self.unlisted.clone()
+    }
+
     fn set(&self, namespace: &str, unlisted: bool) {
+        self.unlisted.set(namespace, unlisted);
         if let Some(m) = &self.metrics {
             m.set_namespace_unlisted(self.kind, namespace, unlisted);
         }
@@ -881,7 +951,8 @@ fn strip<K: ResourceExt>(o: &mut K) {
     o.managed_fields_mut().clear();
 }
 
-/// The claim store and its event broadcast. Every allocation is a claim. The
+/// The claim store, its event broadcast and the claim namespaces given up.
+/// Every allocation is a claim. The
 /// watch is tolerant: a namespace that cannot be listed (its `RoleBinding` was
 /// deleted, say) is given up and listed as `claim_store/<namespace>` on
 /// `/readyz`, instead of holding readiness and leadership on every replica.
@@ -893,15 +964,21 @@ fn claim_watch(
     metrics: &Arc<Metrics>,
     readiness: &Arc<Readiness>,
     shutdown: &CancellationToken,
-) -> (Store<BuildKitClaim>, broadcast::Sender<ClaimEvent>) {
+) -> (
+    Store<BuildKitClaim>,
+    broadcast::Sender<ClaimEvent>,
+    Unlisted,
+) {
     let (claim_store, claim_writer) = reflector::store::<BuildKitClaim>();
     let (claim_tx, _) = broadcast::channel(POD_EVENT_CAPACITY);
+    let report = NamespaceReport::full("claim", Arc::clone(metrics), Arc::clone(readiness));
+    let unlisted = report.unlisted_namespaces();
     let events = tolerant_watch(
         client.clone(),
         claim_namespaces,
         &watcher::Config::default(),
         claim_store.clone(),
-        NamespaceReport::full("claim", Arc::clone(metrics), Arc::clone(readiness)),
+        report,
     )
     .modify(strip);
     let m = Arc::clone(metrics);
@@ -919,13 +996,31 @@ fn claim_watch(
             move |ev| forward(&ctx, ev),
         ),
     );
-    (claim_store, claim_tx)
+    (claim_store, claim_tx, unlisted)
+}
+
+/// A [`tolerant_watch`] of every `BuildKitPool` in `namespaces` (`[]` = all)
+/// but those of namespace `except`. The controller leaves out its own
+/// namespace: it holds the CA Secret, which a worker there could mount, so a
+/// pool there is neither served nor reconciled.
+pub fn pool_watch(
+    client: &Client,
+    namespaces: &[String],
+    except: Option<&str>,
+    store: Store<BuildKitPool>,
+    report: NamespaceReport,
+) -> BoxStream<'static, watcher::Result<watcher::Event<BuildKitPool>>> {
+    let cfg = match except {
+        Some(ns) => watcher::Config::default().fields(&format!("metadata.namespace!={ns}")),
+        None => watcher::Config::default(),
+    };
+    tolerant_watch(client.clone(), namespaces, &cfg, store, report)
 }
 
 /// The worker stores: every `BuildKitPool` and every controller-managed pod
 /// in `namespaces` (`[]` = all), with the `pool_store` and `pod_store`
 /// readiness checks, and the pod event broadcast. The Pool store leaves out
-/// the pools of namespace `except`.
+/// the pools of namespace `except` (see [`pool_watch`]).
 #[must_use]
 pub fn worker_watches_except(
     client: &Client,
@@ -938,14 +1033,10 @@ pub fn worker_watches_except(
     let report = |kind| NamespaceReport::full(kind, Arc::clone(metrics), Arc::clone(readiness));
 
     let (pool_store, pool_writer) = reflector::store::<BuildKitPool>();
-    let pool_cfg = match except {
-        Some(ns) => watcher::Config::default().fields(&format!("metadata.namespace!={ns}")),
-        None => watcher::Config::default(),
-    };
-    let events = tolerant_watch(
-        client.clone(),
+    let events = pool_watch(
+        client,
         namespaces,
-        &pool_cfg,
+        except,
         pool_store.clone(),
         report("pool"),
     )
@@ -1020,7 +1111,7 @@ impl Stores {
             shutdown,
         );
 
-        let (claim_store, claim_tx) =
+        let (claim_store, claim_tx, claims_unlisted) =
             claim_watch(&client, claim_namespaces, &metrics, &readiness, shutdown);
 
         let ca_secret = secret_watch(
@@ -1044,6 +1135,7 @@ impl Stores {
             pods: pod_store,
             pod_events: tx,
             claims: claim_store,
+            claims_unlisted,
             claim_events: claim_tx,
             ca_secret,
             serving_secret,

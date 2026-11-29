@@ -238,12 +238,14 @@ impl AppContext {
     /// leader must neither act on them nor count their workers as strays.
     #[must_use]
     pub fn unlisted_claim_namespaces(&self) -> std::collections::HashSet<String> {
-        self.inner
-            .readiness
-            .degraded()
-            .into_iter()
-            .filter_map(|d| d.strip_prefix("claim_store/").map(str::to_owned))
-            .collect()
+        self.inner.stores.claims_unlisted.names()
+    }
+
+    /// [`Self::unlisted_claim_namespaces`], kept current, for whatever reads
+    /// the claim store again and again.
+    #[must_use]
+    pub fn claims_unlisted(&self) -> stores::Unlisted {
+        self.inner.stores.claims_unlisted.clone()
     }
 
     /// A new claim event subscription.

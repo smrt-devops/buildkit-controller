@@ -19,57 +19,37 @@ pub fn buildkitd_config(cfg: &str, registry_host: Option<&str>) -> String {
         .unwrap_or_else(|| cfg.to_owned())
 }
 
-/// `cfg` with the registry entry of `host`, replacing one the pool set, or why
-/// `cfg` cannot take it: it is not TOML, or `registry` or the host's entry is
-/// not a table. The rest keeps its formatting.
+/// `cfg` with the registry entry of `host`, which replaces whatever the pool
+/// set for that host, or why `cfg` cannot take it: it is not TOML, or
+/// `registry` is not a table. The rest keeps its formatting.
 pub(super) fn with_registry(cfg: &str, host: &str) -> Result<String, String> {
     let mut doc: DocumentMut = cfg
         .parse()
         .map_err(|e: TomlError| format!("is not valid TOML: {}", e.message()))?;
-    let not_table = |key: &str| format!("sets `{key}` to something other than a table");
-    let registry = child(doc.as_item_mut(), "registry").ok_or_else(|| not_table("registry"))?;
-    let entry = child(registry, host).ok_or_else(|| not_table(&format!("registry.\"{host}\"")))?;
-    set(
-        entry,
-        "ca",
-        Value::Array(Array::from_iter(["/certs/ca.crt"])),
-    );
+    let ca = Value::Array(Array::from_iter(["/certs/ca.crt"]));
     let mut pair = InlineTable::new();
     pair.insert("key", "/certs/client.key".into());
     pair.insert("cert", "/certs/client.crt".into());
-    set(entry, "keypair", Value::Array(Array::from_iter([pair])));
-    Ok(doc.to_string())
-}
-
-/// The table `key` of table `parent`, created (as a table of the same kind)
-/// when missing. `None` when either is not a table.
-fn child<'a>(parent: &'a mut Item, key: &str) -> Option<&'a mut Item> {
-    match parent {
+    let keypair = Value::Array(Array::from_iter([pair]));
+    let registry = doc.entry("registry").or_insert_with(|| {
+        let mut new = Table::new();
+        new.set_implicit(true);
+        Item::Table(new)
+    });
+    match registry {
         Item::Table(t) => {
-            let item = t.entry(key).or_insert_with(|| {
-                let mut new = Table::new();
-                new.set_implicit(true);
-                Item::Table(new)
-            });
-            item.is_table_like().then_some(item)
+            let mut entry = Table::new();
+            entry.insert("ca", Item::Value(ca));
+            entry.insert("keypair", Item::Value(keypair));
+            t.insert(host, Item::Table(entry));
         }
         Item::Value(Value::InlineTable(t)) => {
-            if !t.contains_key(key) {
-                t.insert(key, Value::InlineTable(InlineTable::new()));
-            }
-            let (_, item) = t.get_key_value_mut(key)?;
-            item.is_table_like().then_some(item)
+            let entry = InlineTable::from_iter([("ca", ca), ("keypair", keypair)]);
+            t.insert(host, Value::InlineTable(entry));
         }
-        _ => None,
+        _ => return Err("sets `registry` to something other than a table".to_owned()),
     }
-}
-
-/// Set `key` of the table `item` (a table [`child`] returned) to `v`.
-fn set(item: &mut Item, key: &str, v: Value) {
-    if let Some(t) = item.as_table_like_mut() {
-        t.remove(key);
-        t.insert(key, Item::Value(v));
-    }
+    Ok(doc.to_string())
 }
 
 /// The scope id of a scope name: the first 32 hex chars of its SHA-256, so
