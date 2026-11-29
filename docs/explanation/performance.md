@@ -1,225 +1,126 @@
 # Performance
 
-<!-- BRIEF
-Reader: evaluators and contributors.
-Covers: the method, dated results with the commit they were measured on, and how to rerun them.
-Sources moved below: docs/performance.md (whole page).
-Docs audit rows: docs/performance.md:175-181, :17 and :21, :10, :117, :179, :201.
-Old line numbers refer to commit 7d3a2a5.
--->
+This page records how the controller measures against its efficiency targets, how each figure was measured, and how to measure again. Every figure carries the date it was taken and, where it is known, the commit.
 
-<!-- Moved from docs/performance.md:3-215. -->
+| Target | Checked by |
+|---|---|
+| Allocation with a warm pod, p50 under 150 ms | `cargo xtask perf` (kind) |
+| Edge connect overhead, p99 under 5 ms | `cargo xtask perf --loopback` (kind cannot resolve it) |
+| Edge build throughput at least 50% of direct on kind, at least 40% of direct on loopback | Both |
+| Idle replica memory under 40 MiB RSS | `cargo xtask perf` |
+| No API-server polling while idle | `cargo xtask perf` |
 
-This page records how the Rust build measures against its efficiency targets
-and how to repeat the measurement.
+No result files are committed, so a figure here can be checked only by running the task again.
 
-## Results
+## Loopback benchmark
 
-The edge figures below, connect overhead and throughput, are for the `tcp://` edge: the rig dials the edge port directly. The tunnel's extra hop, a WebSocket inside the API connection through a gateway, is not in them (see [Through the tunnel](#through-the-tunnel)).
+`cargo xtask perf --loopback` measures the edge on its own, without buildkit, a cluster or Docker. The benchmark is `crates/server/benches/loopback.rs`, built in release mode, and it uses only the public `edge` API. One process on 127.0.0.1 holds:
 
-Two runs of `cargo xtask perf` on 2026-10-20, each on a fresh kind cluster. The
-measured column is the median of the two runs, with the median of two being
-the mean. The allocation row is the exception: it is one later run, with the
-claim queue (see [Before the claim queue](#before-the-claim-queue)).
+- an upstream that stands in for buildkitd: a TLS server with an internal-CA serving certificate for `<nonce>.<pod>.<pool>.<namespace>.worker.buildkit.internal` and mandatory internal-CA client authentication, which discards what it reads and sends back a requested number of bytes;
+- the real edge listener and proxy, with a client certificate from the client CA whose SAN names the allocation, resolved to the upstream through a one-pod store;
+- a client that talks to the edge or straight to the upstream. The direct path uses the edge client certificate, as the kind rig does.
 
-| Target | Measured, median of 2 | Run 1 | Run 2 | Verdict |
-|---|---|---|---|---|
-| Allocation p50 with a warm pod under 150 ms | p50 15.2 ms, p95 21.9 ms, p99 25.6 ms (one run, with the claim queue) | 15.2 / 21.9 / 25.6 ms | none | Pass |
-| Edge connect overhead p99 under 5 ms, 1 connection at a time | p99 +0.0 ms, p50 +0.3 ms | +0.3 / +0.3 ms | -0.3 / +0.2 ms | p99 not resolved on kind; p50 overhead +0.2 to +0.3 ms. Pass on loopback, see below |
-| Edge connect overhead p99 under 5 ms, 8 connections at a time | p99 -2.0 ms, p50 +0.5 ms | -2.6 / +0.5 ms | -1.4 / +0.5 ms | p99 not resolved on kind; p50 overhead +0.5 ms in both runs. Pass on loopback, see below |
-| Edge build throughput at least 50% of direct on kind (loopback checks at least 40% of direct) | edge 310 MB/s, direct 349 MB/s | 343 / 364 MB/s | 276 / 333 MB/s | Pass at 89% of direct. Loopback measures 1.6 GiB/s with one stream, see below |
-| Idle replica RSS under 40 MiB | 12.9 to 14.3 MiB per replica | 14.3, 13.3 MiB | 12.9, 13.8 MiB | Pass |
-| No API-server polling while idle | 0 get or list calls in 300 s | 0 | 0 | Pass |
+Client, edge and upstream share one multi-threaded Tokio runtime and the same cores, so the edge competes with both ends for CPU. That makes the throughput share conservative. A connect is a full TCP and mTLS connect plus the first response byte: 2000 samples per path and concurrency level, after 200 warm-up connects. Throughput moves 512 MiB per run, split across 1 or 8 streams, after one warm-up run.
 
-Each run made 100 allocations and 1000 connects per path and concurrency
-level. A p99 over 100 allocations is the second slowest sample, so it moves a
-lot between runs. The p50 is stable.
+The task prints the tables and one verdict line per check, and exits non-zero on any `MISS`.
 
-The rig is a single-node kind cluster, kind v0.32.0, in Docker Desktop on an
-arm64 Mac with 10 CPUs and 12 GiB given to the Docker VM. The controller runs
-two replicas from the edge-verify fixture: restricted PodSecurity, read-only
-root filesystem, and the image from `cargo xtask image`.
+- A connect row passes when the p99 overhead (edge p99 minus direct p99) is under 5 ms. It is inconclusive when the overhead is over 5 ms but inside the direct path's own p99 minus p50 spread, and a miss when it is past both.
+- A throughput row passes when the edge reaches 40% of direct. The edge decrypts and re-encrypts every byte, so about half of direct is its CPU-bound ceiling. GiB/s is reported, not judged, because it depends on the machine.
 
-### Before the claim queue
+### Results, 2026-11-29
 
-The allocation row comes from one run on the same rig after every allocation became a claim, which costs about three API-server writes (the claim create, the pod patch and the claim status). The other rows are from the two runs before that change, which left the edge and idle replicas alone. Before the change, when the API replica patched the pod itself, a warm allocation measured p50 8.5 ms, p95 15.1 ms and p99 21.6 ms. One run is not a median: rerun `cargo xtask perf` twice to restore one.
+Three runs at commit `3123093` on an Apple M4 Pro with 14 cores. Other builds ran on the machine at the same time (load average about 28), so these runs are noisier than an idle machine gives. Medians of the three:
 
-### Allocation latency
-
-The client is `curl` in a pod in the pool namespace. It sends one HTTP POST to
-`/v1/allocations` over a new TLS connection, with a projected `ServiceAccount`
-token. The clock stops when the 201 response with the client certificate
-has arrived. That is curl's `time_total`, so it includes DNS for the API
-Service name, the TCP connect, the TLS handshake, the token check, the claim
-on the pod and the certificate issue. Before each batch of 4 allocations the
-task waits until at least 4 free worker pods are Ready, so every allocation
-finds a warm pod. The task releases the batch with DELETE afterwards.
-
-### Edge connect overhead
-
-Each connect is a fresh `curl --http2` with a client certificate that sends one
-request and stops at the first response byte, curl's `time_starttransfer`.
-buildkitd answers a plain HTTP/2 GET with 415, and every one of the 8000
-connects in the two runs got that 415, so every request reached buildkitd.
-
-- Direct: from a pod in the controller namespace that the worker
-  `NetworkPolicy` admits, straight to the worker pod IP on port 1234, with an
-  edge client certificate from the internal CA.
-- Through the edge: from the client pod in the pool namespace, to the edge
-  Service ClusterIP on port 8444, with the allocation's client certificate.
-
-Both paths reach the same worker pod and use an IP address, so neither pays for
-a DNS lookup. The overhead is the edge path's percentile minus the direct
-path's percentile at the same concurrency. That figure includes the edge's
-second TLS handshake to the worker, so it is stricter than a target of "on top
-of the TLS handshakes". The p99 difference is negative at concurrency 8
-because the direct handshake to buildkitd has a longer tail than the handshake
-to the edge. The direct handshake p99 was 6.9 to 9.9 ms against 3.9 to 4.9 ms
-for the edge. The p50 difference, +0.2 to +0.3 ms at 1 connection and +0.5 ms at 8, is the better estimate of what
-the edge adds.
-
-This is a gap, as throughput is. A negative p99 difference does not show that
-the edge meets the p99 target. It shows that the direct path's tail on this
-setup is wider than any overhead the edge adds, so the p99 overhead is not
-resolved here. `cargo xtask perf` treats the direct path's p99 minus its p50 as
-the rig's noise. A row is inconclusive when the p99 difference is negative, or
-when it is over 5 ms but inside that spread. It is a miss when the difference
-is over both 5 ms and the spread, and a pass when it is under 5 ms. On kind at
-concurrency 8 the direct p99 ran 13 to 86 ms over its p50. The loopback
-benchmark below resolves the target with a TLS sink in place of buildkitd.
-
-### Edge throughput
-
-The task copies a 512 MiB random file into a `FROM scratch` image with
-`buildctl build --no-cache`, once through the edge and once direct to the same
-worker, as `edge-verify` does. MB/s is 512 MiB over the wall time of the
-build, so it includes buildkit's context transfer and snapshot write.
-
-The edge ran at 83 to 94 percent of the direct path. The direct path, which
-has no edge in it, peaked at 364 MB/s. On this rig the ceiling is the build
-path and the Docker Desktop VM, not the edge. All pods share the VM's CPUs,
-every byte crosses the kind node's pod network, buildkitd writes the file
-through rootless overlay storage, and through the edge every byte is encrypted
-and decrypted twice. A kind cluster cannot show whether the edge reaches
-1 GiB/s. Later runs measured the direct path at 70 to 93 MB/s, with the edge at
-109 and 139 percent of it. `cargo xtask perf` therefore judges the edge on kind
-against direct, and passes it at 50 percent or more. The loopback benchmark
-measures the proxy's own rate.
-
-The edge copies with `tokio::io::copy_bidirectional_with_sizes` and 64 KiB
-buffers per direction in `crates/server/src/edge/proxy.rs`. Nothing in that
-path looks like a limit below 1 GiB/s. The loopback benchmark below measures
-the proxy without buildkit or a cluster. No product change was needed.
-
-### Through the tunnel
-
-No rig measures the tunnel's overhead against the `tcp://` edge. The one measurement available is a manual one: a 1 GB build context and a 1 GB image through a TLS-terminating Envoy Gateway on EKS took about 36 to 73 s up and about 38 s down in two runs. It is noisy and from a single cluster, so read it as an order of magnitude, not a rate.
-
-## Loopback
-
-`cargo xtask perf --loopback` checks the two targets that kind could not
-resolve: the edge's share of direct throughput and its connect overhead. It
-needs no kind and no Docker. The benchmark is
-`crates/server/benches/loopback.rs`, built in release mode, and it uses only
-the public `edge` API. One process on 127.0.0.1 holds:
-
-- an upstream that stands in for buildkitd: a TLS server with an internal-CA
-  serving cert for `<pool>.<namespace>.worker.buildkit.internal` and mandatory
-  internal-CA client auth, which sinks what it reads and sends back a requested
-  number of bytes;
-- the real listener and `ProxyHandler`, with a client cert signed by the client
-  CA whose SAN names the allocation, resolved to the upstream through a
-  one-pod reflector store;
-- a client that talks to either the edge or the upstream directly. Direct uses
-  the edge client cert, as the kind rig does.
-
-Client, edge and upstream share one multi-threaded Tokio runtime and the same
-cores, so the edge competes with both ends, as it would not in production.
-That makes the throughput figure conservative. Connect latency is a full TCP
-and mTLS connect plus the first response byte, 2000 samples per path and
-concurrency level after a 200-connect warm-up. Throughput moves 512 MiB per run
-in total, split across 1 or 8 streams, after one warm-up run.
-
-Three runs on 2026-10-20 on an arm64 Mac, medians:
-
-| Target | Measured, median of 3 | Run 1 / 2 / 3 | Verdict |
+| Check | Median | Runs 1 / 2 / 3 | Verdict |
 |---|---|---|---|
-| Edge throughput at least 40% of direct | 1 stream: upload 1.62, download 1.60 GiB/s, about 55 to 87 percent of direct. 8 streams: upload 2.82, download 2.25 GiB/s, about half of direct | upload 1 stream 1.57 / 1.62 / 1.62 | Pass |
-| Edge connect overhead p99 under 5 ms, 1 at a time | +0.42 ms (edge p99 0.70 ms, direct 0.28 ms) | +0.47 / +0.42 / +0.42 | Pass |
-| Edge connect overhead p99 under 5 ms, 8 at a time | +0.72 ms (edge p99 1.21 ms, direct 0.48 ms) | +0.71 / +0.72 / +0.74 | Pass |
+| Connect overhead p99, 1 at a time | +1.73 ms | +0.72 / +3.33 / +1.73 ms | Pass in all three |
+| Connect overhead p99, 8 at a time | +1.97 ms | +5.26 / +1.79 / +1.97 ms | Miss in run 1, pass in runs 2 and 3 |
+| Upload, 1 stream | 1.01 GiB/s, 61% of direct | 61 / 50 / 204% | Pass |
+| Upload, 8 streams | 2.66 GiB/s, 53% of direct | 53 / 53 / 42% | Pass |
+| Download, 1 stream | 1.26 GiB/s, 62% of direct | 62 / 87 / 58% | Pass |
+| Download, 8 streams | 2.45 GiB/s, 48% of direct | 50 / 46 / 48% | Pass |
 
-Direct to the upstream, the same runs give 2.74 GiB/s upload and 1.98 GiB/s
-download with one stream, and 5.23 and 4.76 GiB/s with eight. The edge keeps
-55 to 87 percent of the direct rate with one stream and about half with eight.
-Both ends of the direct path run on the same cores as the edge, so the edge's
-share of the CPU is what bounds the 8-stream figure.
+The miss in run 1 had a direct p99 spread of only 0.28 ms, so the 5.26 ms overhead counts as a miss, not as noise. The same row passed in the next two runs. Run 3's 204% for one upload stream comes from a slow direct run (0.47 GiB/s), not a fast edge. Rerun on an idle machine before treating any of these as a baseline.
 
-Connect overhead medians, edge minus direct:
+### Results, 2026-10-20
 
-| Concurrency | p50 | p95 | p99 |
+Three runs on an arm64 Mac, before the first commit in this repository's history, so no commit identifies the code. Medians:
+
+| Check | Median | Runs 1 / 2 / 3 |
+|---|---|---|
+| Connect overhead p99, 1 at a time | +0.42 ms (edge 0.70 ms, direct 0.28 ms) | +0.47 / +0.42 / +0.42 ms |
+| Connect overhead p99, 8 at a time | +0.72 ms (edge 1.21 ms, direct 0.48 ms) | +0.71 / +0.72 / +0.74 ms |
+| Throughput, 1 stream | upload 1.62, download 1.60 GiB/s, 55 to 87% of direct | upload 1.57 / 1.62 / 1.62 GiB/s |
+| Throughput, 8 streams | upload 2.82, download 2.25 GiB/s, about half of direct | |
+
+Direct, the same runs gave 2.74 GiB/s upload and 1.98 GiB/s download with one stream, and 5.23 and 4.76 GiB/s with eight. Both ends of the direct path ran on the same cores as the edge, so the edge's share of the CPU bounded the 8-stream figure.
+
+The edge copies with `tokio::io::copy_bidirectional_with_sizes` and 64 KiB buffers per direction (`crates/server/src/edge/proxy.rs`). Neither set of runs showed a reason to change them.
+
+## kind benchmark
+
+`cargo xtask perf` runs the controller on a single-node kind cluster and measures allocation latency, edge overhead and throughput through a real buildkitd, idle memory and idle API traffic. The controller runs two replicas with restricted Pod Security and a read-only root filesystem, from the image `cargo xtask image` builds.
+
+### Method
+
+Allocation latency. The client is `curl` in a pod in the pool namespace. It sends one `POST /v1/allocations` over a new TLS connection with a projected ServiceAccount token. The clock stops when the `201` with the certificate has arrived, curl's `time_total`. That includes DNS for the API Service, the TCP connect, the TLS handshake, the token check, the bind and the certificate issue. Before each batch of 4 allocations the task waits until at least 4 free worker pods are Ready, so every allocation finds a warm pod, and it releases the batch afterwards. A p99 over 100 allocations is the second slowest sample, so it moves a lot between runs. The p50 is stable.
+
+Edge connect overhead. Each connect is a fresh `curl --http2` with a client certificate that sends one request and stops at the first response byte, curl's `time_starttransfer`. buildkitd answers a plain HTTP/2 GET with 415, so a 415 shows the request reached buildkitd. The direct path runs from a pod in the controller namespace, which the worker NetworkPolicy admits, to the worker pod IP on port 1234 with an edge client certificate. The edge path runs from the client pod to the edge Service on port 8444 with the allocation's certificate. Both dial an IP address. The overhead is the edge percentile minus the direct percentile, and it includes the edge's second TLS handshake to the worker. On kind the direct path's tail is wider than anything the edge adds, so the p99 overhead often comes out negative and the row is inconclusive. That is why the loopback benchmark judges this target.
+
+Throughput. The task copies a 512 MiB random file into a `FROM scratch` image with `buildctl build --no-cache`, once through the edge and once direct to the same worker. MB/s is 512 MiB over the build's wall time, so it includes BuildKit's context transfer and snapshot write. On kind the ceiling is the build path and the Docker VM, not the edge, so the task judges the edge against direct.
+
+Idle memory. After the measurements the task releases every allocation, waits until the pool is back at 5 warm pods, waits one more minute, and runs the idle window, 300 seconds by default. At its end it reads `VmRSS` from `/proc/<pid>/status` of each controller container on the kind node, finding the PID with `crictl`.
+
+Idle API traffic. The kind API server logs every request from the controller's ServiceAccount at the `Metadata` audit level. The task counts the audit events written during the idle window: a watch once when it starts, every other request once when it completes. Any get or list outside leader election counts as polling and fails the target.
+
+### Results, 2026-10-20
+
+Two runs on 2026-10-20, each on a fresh cluster, before the first commit in this repository's history and before every allocation became a claim. The rig was kind v0.32.0 in Docker Desktop on an arm64 Mac with 10 CPUs and 12 GiB for the Docker VM. Each run made 100 allocations and 1000 connects per path and concurrency level.
+
+| Target | Run 1 | Run 2 | Verdict |
 |---|---|---|---|
-| 1 | +0.38 ms | +0.44 ms | +0.42 ms |
-| 8 | +0.63 ms | +0.70 ms | +0.72 ms |
+| Allocation p50 with a warm pod under 150 ms | p50 8.5 ms, p95 15.1 ms, p99 21.6 ms (median of the two runs) | Included in the median | Pass |
+| Edge connect overhead p99, 1 at a time | +0.3 ms (p50 +0.3 ms) | -0.3 ms (p50 +0.2 ms) | Inconclusive on kind |
+| Edge connect overhead p99, 8 at a time | -2.6 ms (p50 +0.5 ms) | -1.4 ms (p50 +0.5 ms) | Inconclusive on kind |
+| Edge throughput at least 50% of direct | 343 MB/s edge, 364 MB/s direct | 276 MB/s edge, 333 MB/s direct | Pass, 89% of direct |
+| Idle replica RSS under 40 MiB | 14.3 and 13.3 MiB | 12.9 and 13.8 MiB | Pass |
+| No API-server polling while idle | 0 get or list in 300 s | 0 | Pass |
 
-The loopback direct tail is tight (p99 under 0.5 ms), so unlike on kind the
-p99 overhead is a real positive number. It is the edge's second handshake to
-the upstream plus the proxy hop, and it sits an order of magnitude under the
-5 ms target. The throughput runs fall in a 1.57 to 1.62 GiB/s band for one
-stream upload, so no profiling or change to the 64 KiB copy buffers in
-`crates/server/src/edge/proxy.rs` was needed.
+The p50 overhead, +0.2 to +0.3 ms at one connection and +0.5 ms at eight, is the better estimate of what the edge adds on kind. The direct handshake's p99 ran 6.9 to 9.9 ms against 3.9 to 4.9 ms for the edge.
 
-### Idle replica RSS
-
-After the measurements the task releases every allocation, waits until the
-pool is back at 5 warm pods, waits one more minute and then runs the idle
-window. At the end of the window it reads `VmRSS` from `/proc/<pid>/status` of
-each controller container on the kind node, finding the PID with `crictl`.
-Both replicas, leader and follower, stayed between 12.9 and 14.3 MiB.
-
-### API requests while idle
-
-The kind cluster runs with an API-server audit policy that logs every request
-from the controller's `ServiceAccount` at the `Metadata` level and nothing
-else. The task counts the audit events written during a 300-second idle window.
-A watch counts once when it starts and every other request counts once when it
-completes. Both runs logged the same 159 requests:
+Both runs logged 159 requests in the idle window:
 
 | Request | Count | Reason |
 |---|---|---|
-| update leases | 150 | Leader-election renewals, one every 2 s on average across both replicas. |
-| watch buildkitpools, pods, secrets, leases | 9 | Watches that restart when the API server closes them after its watch timeout. |
-| get or list, any resource | 0 | |
+| update leases | 150 | The leader renews its Lease every 2 seconds (`renewInterval`). |
+| watch buildkitpools, pods, secrets, leases | 9 | Watches restart when the API server closes them at its watch timeout. |
+| get or list | 0 | |
 
-The renewals are the cost of `Lease`-based leader election and are not
-polling. A get or list outside leader election would be polling, and the task
-fails the target if it sees one.
+The code has changed since. It also watches `buildkitclaims`, so a current run counts those watch restarts too. The leader applies each pool's NetworkPolicy and ServiceAccount and the CA bundle ConfigMap again every 5 minutes, so a 300-second window can also hold one patch of each. These are watches and writes, not polling.
 
-## Running it
+### Later allocation figures
 
-```bash
+One run on the same rig after allocations became claims, recorded in commit `969b066` on 2026-10-29, measured a warm allocation at p50 15.2 ms, p95 21.9 ms and p99 25.6 ms. A claim costs about three API-server writes: the claim create, the pod patch and the claim status. Two later local runs, on 2026-10-30 and 2026-11-02, measured p50 28.3 and 65.4 ms and p99 120.1 and 436.1 ms, with idle RSS up to 16.9 MiB. Their commits were not recorded. All of these pass the targets.
+
+### The tunnel
+
+No rig measures the tunnel against the `tcp://` edge. The only figure is a manual one: a 1 GB build context and a 1 GB image through a TLS-terminating Envoy Gateway on EKS took about 36 to 73 seconds up and about 38 seconds down, in two runs. Its date and commit were not recorded. Read it as an order of magnitude, not a rate.
+
+## Running the benchmarks
+
+The loopback benchmark needs only the Rust toolchain and takes about two minutes after the first build:
+
+```sh
+cargo xtask perf --loopback
+```
+
+The kind benchmark needs Docker, kind, kubectl and the `moby/buildkit:rootless` image, and takes about 15 minutes, 5 of them in the idle window:
+
+```sh
 RUSTC_WRAPPER="" SCCACHE_DISABLE=1 cargo xtask perf
 ```
 
-The task needs Docker, kind and kubectl, and the `moby/buildkit:rootless`
-image that `edge-verify` also uses. A run takes about 15 minutes, 5 of them in
-the idle window. Options:
-
-- `--batches N` sets the number of allocation batches, 4 allocations each.
-  The default is 25.
+- `--batches N` sets the number of allocation batches, 4 allocations each. The default is 25.
 - `--idle-secs S` sets the idle window. The default is 300.
 
-The task creates the kind cluster `bk-perf` with a private kubeconfig under
-`target/perf`, never touches `~/.kube/config`, and deletes the cluster on every
-exit path. It prints the table and writes it to `target/perf/result-<unix
-time>.md`, with the raw allocation samples in `target/perf/alloc-<unix
-time>.txt`. The method is in `xtask/src/perf.rs`.
-
-For the loopback benchmark alone, run `cargo xtask perf --loopback`. It takes
-about two minutes after the first build and prints the tables above, then one
-verdict line per check. GiB/s is reported, not judged, because it depends on
-the machine. Each throughput row passes when the edge reaches 40 percent of
-direct: the edge decrypts and re-encrypts every byte, so about half of direct
-is its CPU-bound ceiling, and the lowest row measured on the Mac was 45
-percent. Each connect row uses the kind rule above: under 5 ms at p99 is a
-pass, over 5 ms but inside the direct p99-p50 spread is inconclusive, and past
-both is a miss. Any MISS makes the benchmark exit non-zero.
+The task creates the kind cluster `bk-perf`, or `bk-perf-$BK_KIND_SUFFIX` when that variable is set, with a private kubeconfig under `target/perf`. It never touches `~/.kube/config` and deletes the cluster on every exit path. It prints the table and writes it to `target/perf/result-<unix time>.md`, with the raw allocation samples in `target/perf/alloc-<unix time>.txt`. The method is in `xtask/src/perf.rs`.

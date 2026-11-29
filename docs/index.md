@@ -1,32 +1,45 @@
 # buildkit-controller
 
-<!-- BRIEF
-Reader: everyone landing on the site. Platform engineers, CI users, operators, evaluators.
-Covers:
-- What the controller is in two sentences, and the problem it solves (one worker pod per CI job, warm pools, built-in cache).
-- One diagram of the mental model: CI job -> API -> claim -> worker pod, build traffic through the edge.
-- Where each reader starts: evaluate on kind, install on a real cluster, wire CI, operate, reference.
-- The version this site describes (the header shows it) and where other versions are.
-Sources: README.md:1-16 (intro and Why, copied below; README.md stays the GitHub landing page and is trimmed later),
-README.md:91-103 (the old documentation index, replace with the entry points above).
-Docs audit rows: README.md:12 ("one first-in, first-out queue per pool", check against fair share),
-README.md:12 ("No HTTP request stays open longer than 25 seconds"), README.md:95, README.md:99.
-Old line numbers refer to commit 7d3a2a5.
--->
+buildkit-controller is a Kubernetes controller that gives each CI job its own BuildKit worker. It keeps a pool of warm worker pods, hands one to a job when it asks, and deletes the pod when the job is done. Jobs build on it with buildx's remote driver, from a GitHub Action or a shell script, and get a built-in layer cache with no setup.
 
-<!-- Moved from README.md:3-16. -->
+A shared, long-lived BuildKit daemon mixes the caches and CPU of unrelated jobs, and a compromised build can reach the builds after it. One builder per job fixes that, but then someone has to keep capacity warm, queue jobs when it runs out, expire forgotten builders, and issue certificates. The controller does that work:
 
-GitHub ARC, but for remote BuildKit daemons. The controller keeps a pool of BuildKit workers on your Kubernetes cluster, hands one to each CI job, and deletes it when the job ends. Jobs reach their worker with buildx's remote driver. There is no client CLI.
+- Each build gets its own worker pod, used once and then deleted.
+- A pool keeps `scaling.min` pods warm, or follows a time-of-day schedule, and grows to `scaling.max`. When the pool is full, requests wait in a queue for up to the pool's `queueTimeout`. The queue is first in, first out, except that an owner already holding half of `scaling.max` lets other owners go first.
+- The queue is a set of `BuildKitClaim` objects, so it survives restarts. No allocation request stays open longer than 25 seconds; a waiting client polls for its turn.
+- One install serves any number of pools, such as amd64, arm64 and per-team pools, in the namespaces listed in `watchNamespaces`.
+- Every build connection goes through an mTLS edge. Behind a gateway that terminates TLS, it travels in a WebSocket tunnel on the API's own route, so one hostname is enough.
+- The cache keeps each repository apart. Protected-branch builds write the shared cache. Other builds, fork pull requests included, read it and write only a cache of their own branch, which no trusted build reads.
 
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](../LICENSE)
+```mermaid
+flowchart LR
+    CI[CI job] -- "1. POST /v1/allocations" --> API
+    subgraph Controller
+        API[API :8443]
+        Edge[Edge :8444]
+        Leader[Leader]
+    end
+    API -- "2. BuildKitClaim" --> Leader
+    Leader -- "3. bind a warm pod" --> W[Worker pod]
+    CI -- "4. build over mTLS" --> Edge
+    Edge --> W
+    W -- "layer cache" --> R[Cache registry]
+```
 
-## Why
+The job sends a token and a public key, the API records the request as a claim, the leader binds the claim to a warm pod and signs a certificate for the job, and the job's build traffic reaches that pod through the edge. [Concepts](concepts.md) defines each part.
 
-Long-lived BuildKit daemons share caches and CPU between unrelated jobs, and a compromised build can reach the next one. Per-job builders on a shared cluster fix that, but you then need warm capacity, queueing, expiry and certificates. buildkit-controller does that work.
+## Where to start
 
-- Each build gets its own worker pod. No other build runs on it, and the controller deletes the pod when the allocation ends.
-- A pool keeps `scaling.min` warm pods (zero by default, or a time-of-day schedule) and grows to `scaling.max`. When the pool is full, requests wait in one first-in, first-out queue per pool, up to the pool's `queueTimeout`. The queue is a list of `BuildKitClaim` objects, so it survives restarts and `kubectl get bkc -A` shows it. No HTTP request stays open longer than 25 seconds: the client polls for its place.
-- One install serves any number of pools in the namespaces you list in `watchNamespaces`, so amd64, arm64 and per-team pools live side by side. Outside them, its own namespace and `claims.namespaces` the controller can write nothing.
-- The GitHub Action allocates builders for one or more pools and releases them when the job finishes, even after a failure.
-- Builds get a cache with nothing to set up. The chart runs a small registry that only worker pods can reach, and the allocation response carries the `--cache-from` and `--cache-to` values for it. Each repository has its own cache. Pushes, schedules and manual runs on protected branches read and write it. Other builds, fork pull requests included, read it and cannot write it, so they start warm and cannot poison it. They write a cache of their own branch or pull request instead, which no trusted build reads ([details](install/build-cache.md#build-cache)).
+| You want to | Read |
+|---|---|
+| See it work on a laptop | [Try it on kind](get-started/try-on-kind.md) |
+| Install it and run a first GitHub Actions build | [First build on a real cluster](get-started/first-build.md) |
+| Plan a production install | [Requirements](install/requirements.md), then [Install the chart](install/install.md) and [Designing pools](install/pools.md) |
+| Build from GitHub Actions, GitLab or another CI system | [GitHub Actions](ci/github-actions.md), [GitLab CI](ci/gitlab.md), [Other CI systems](ci/other-ci.md) |
+| Run it day to day | [Observability](operate/observability.md), [Capacity and scaling](operate/capacity.md), [Troubleshooting](operate/troubleshooting.md) |
+| Look up a field, value, metric or API code | [Reference](reference/buildkitpool.md) |
+| Review its design and security | [Architecture](explanation/architecture.md), [Security model](explanation/security-model.md) |
 
+## Versions
+
+This site has one copy of the documentation per release, plus `main` for unreleased code. The menu at the top of each page switches between them, and the line at the bottom of each page names the version and commit it was built from. Pages for `main` carry a banner, because they can describe features no release has yet. The [Changelog](project/changelog.md) lists what changed in each release.
