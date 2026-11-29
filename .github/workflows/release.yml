@@ -72,9 +72,38 @@ jobs:
         with:
           command: check advisories
 
+  # The tag's documentation, attached to the release by the helm job. It runs before the
+  # image builds, so a book that does not build (a broken link, no changelog heading for
+  # the version) stops the release before anything is pushed. No cache: this job feeds the release.
+  docs:
+    name: Build the docs of the tag
+    needs: gate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/mdbook
+      - name: Build the book for the tag
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cargo xtask docs --ref "$REF_NAME"
+          mkdir -p docs-dist
+          tar -czf "docs-dist/buildkit-controller-docs-${REF_NAME}.tar.gz" -C target/book/html .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs
+          path: docs-dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
   build:
     name: Build ${{ matrix.arch }}
-    needs: gate
+    needs: [gate, docs]
     strategy:
       fail-fast: true
       matrix:
@@ -306,7 +335,7 @@ jobs:
 
   helm:
     name: Package Helm chart
-    needs: [index, tag]
+    needs: [index, tag, docs]
     runs-on: ubuntu-24.04
     permissions:
       contents: write # create the release and upload assets
@@ -395,9 +424,16 @@ jobs:
           gh attestation verify buildkit-controller-${REF_NAME#v}.tgz -R ${REPO}
           \`\`\`
           NOTES
+      # The docs workflow publishes this book at /<tag>/ once the run finishes.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: docs
+          path: dist
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
-          files: dist/*.tgz
+          files: |
+            dist/*.tgz
+            dist/buildkit-controller-docs-*.tar.gz
           body_path: notes.md
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}

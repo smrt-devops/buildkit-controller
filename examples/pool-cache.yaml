@@ -27,7 +27,7 @@ spec:
     rules:
       # Pushes only: pull_request_target, workflow_run and issue_comment runs can
       # run fork code, and this pool has no node isolation (see "Running untrusted
-      # builds" in docs/operations.md).
+      # builds" in docs/install/worker-security.md).
       - oidc:
           issuer: https://token.actions.githubusercontent.com
           claims:

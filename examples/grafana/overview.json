@@ -52,7 +52,7 @@
     },
     {
       "id": 5, "type": "stat", "title": "Soonest certificate expiry (days)",
-      "description": "Days until the first certificate the controller reports expires: the client CA, the internal CA, or a replica's edge certificates. Under 30 days, plan the rotation in docs/operations.md before it lapses.",
+      "description": "Days until the first certificate the controller reports expires: the client CA, the internal CA, or a replica's edge certificates. Under 30 days, plan the rotation in docs/operate/lifecycle.md before it lapses.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {"h": 4, "w": 4, "x": 16, "y": 0},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}},
@@ -98,7 +98,7 @@
     },
     {
       "id": 10, "type": "timeseries", "title": "Certificate expiry by kind (days)",
-      "description": "Days left on each certificate kind, the soonest across replicas. client_ca and internal_ca are long lived, edge_serving and edge_client renew themselves. A line heading to 0 means the matching rotation did not happen: follow docs/operations.md.",
+      "description": "Days left on each certificate kind, the soonest across replicas. client_ca and internal_ca are long lived, edge_serving and edge_client renew themselves. A line heading to 0 means the matching rotation did not happen: follow CA rotation in docs/operate/lifecycle.md.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 12},
       "fieldConfig": {"defaults": {"unit": "d"}},
@@ -106,7 +106,7 @@
     },
     {
       "id": 11, "type": "timeseries", "title": "Kubernetes watch errors",
-      "description": "Errors per second from the controller's Kubernetes watches and from the cache registry's pod and pool watches, by what is watched. The watch retries by itself. A flow that does not stop means the API server is unreachable or RBAC is missing: see Kubernetes API outages in docs/operations.md.",
+      "description": "Errors per second from the controller's Kubernetes watches and from the cache registry's pod and pool watches, by what is watched. The watch retries by itself. A flow that does not stop means the API server is unreachable or RBAC is missing: see Kubernetes API outages in docs/operate/troubleshooting.md.",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {"h": 8, "w": 12, "x": 0, "y": 20},
       "fieldConfig": {"defaults": {"unit": "ops"}},

@@ -26,7 +26,7 @@ auth:
     maxReviewsPerIp: 32
 
 # The API route on the Gateway bk (namespace gateway-system), on its HTTPS listener, where
-# the Gateway's certificate is publicly trusted. See helm/buildkit-controller/README.md#exposure
+# the Gateway's certificate is publicly trusted. See https://smrt-devops.github.io/buildkit-controller/latest/install/exposure.html
 # for a Gateway to match.
 gateway:
   api:

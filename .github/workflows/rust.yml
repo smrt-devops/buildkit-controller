@@ -52,8 +52,8 @@ jobs:
           persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2
 
-  # The chart matches the code: the generated CRD is current, and helm lint, the golden
-  # renders, the invalid-values fixtures and the NOTES checks pass. Needs no cluster.
+  # The chart and the docs match the code: the generated CRDs and reference pages (crdgen --check)
+  # are current, and helm lint, the golden renders, the invalid-values fixtures and the NOTES checks pass. Needs no cluster.
   chart:
     runs-on: ubuntu-24.04
     env:

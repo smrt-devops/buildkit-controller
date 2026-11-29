@@ -1,6 +1,6 @@
 //! `cargo xtask perf` measures the plan's efficiency targets on a throwaway
 //! kind cluster (`bk-perf`). The method and the recorded runs are in
-//! `docs/performance.md`. The task measures:
+//! `docs/explanation/performance.md`. The task measures:
 //!
 //! 1. Allocation latency with a warm pod: `curl` in a client pod times an
 //!    HTTP POST to `/v1/allocations` up to the 201 that carries the client

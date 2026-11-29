@@ -1,6 +1,6 @@
 # Dashboards
 
-Four Grafana dashboards in [`examples/grafana`](../examples/grafana) cover the controller and the cache registry. They read Prometheus only and use the metrics listed in the [metrics reference](metrics.md).
+Four Grafana dashboards in [`examples/grafana`](../../examples/grafana) cover the controller and the cache registry. They read Prometheus only and use the metrics listed in the [metrics reference](../reference/metrics.md).
 
 | Dashboard | Use it to |
 |---|---|
@@ -13,16 +13,9 @@ Each dashboard has a Data source variable, and the namespace and pool variables 
 
 ## Scraping
 
-Prometheus must scrape both metrics Services, because the cache panels read the registry pod and everything else reads the controller replicas.
+Prometheus must scrape both metrics Services, `<fullname>-metrics` and `<fullname>-registry`: the cache panels read the registry pod, and every other panel reads the controller replicas. [Observability](observability.md#scraping) covers the setup.
 
-| Service | Port | What it serves |
-|---|---|---|
-| `<fullname>-metrics` | `metrics` | Controller replicas. Only the leader exports the pool and claim gauges. |
-| `<fullname>-registry` | `metrics` | The cache registry pod. |
-
-With the default naming the Services are `buildkit-controller-metrics` and `buildkit-controller-registry`. With the Prometheus Operator, `metrics.serviceMonitor.enabled` creates one ServiceMonitor that selects both. Without it, add a scrape job for each Service. Do not add your own scrape of the registry Service next to the chart's ServiceMonitor, or its series are collected twice.
-
-Both pods export `buildkit_watch_errors_total` and `buildkit_watch_namespace_unlisted`. The dashboards sum or take the maximum over pods for every panel, so a query holds whichever pods are scraped.
+Every panel sums or takes the maximum over the pods it reads, so a panel works whichever replica leads. The two watch panels on the overview, Kubernetes watch errors and Namespaces a watch cannot list, read `buildkit_watch_errors_total` and `buildkit_watch_namespace_unlisted`, which both pods export, so they show the controller's and the registry's watches together. The registry's `buildkit_watch_errors_total` has no series until its first error.
 
 ## Import
 
@@ -61,7 +54,7 @@ The tables are generated from the JSON files by `cargo xtask crdgen`, and `cargo
 
 ### BuildKit build cache
 
-File: [`cache.json`](../examples/grafana/cache.json).
+File: [`cache.json`](../../examples/grafana/cache.json).
 
 | Panel | Query | What it shows and what to do |
 |---|---|---|
@@ -83,7 +76,7 @@ File: [`cache.json`](../examples/grafana/cache.json).
 
 ### BuildKit edge and API
 
-File: [`edge-api.json`](../examples/grafana/edge-api.json).
+File: [`edge-api.json`](../../examples/grafana/edge-api.json).
 
 | Panel | Query | What it shows and what to do |
 |---|---|---|
@@ -94,7 +87,7 @@ File: [`edge-api.json`](../examples/grafana/edge-api.json).
 | Client handshake latency | `histogram_quantile(0.5, sum by (le, transport) (rate(buildkit_edge_handshake_seconds_bucket[$__rate_interval])))`<br>`histogram_quantile(0.99, sum by (le, transport) (rate(buildkit_edge_handshake_seconds_bucket[$__rate_interval])))` | Client TLS handshake time at the edge, 50th and 99th percentile by transport, including certificate verification. Milliseconds are normal. Seconds mean the edge is CPU starved or clients connect over a bad network. |
 | Upstream connect latency | `histogram_quantile(0.5, sum by (le, transport) (rate(buildkit_edge_upstream_connect_seconds_bucket[$__rate_interval])))`<br>`histogram_quantile(0.99, sum by (le, transport) (rate(buildkit_edge_upstream_connect_seconds_bucket[$__rate_interval])))` | Time from the end of the client handshake to the end of the TLS handshake with the worker: the edge's own overhead. It should stay in milliseconds. A rise means the worker pods or the pod network are slow to accept connections. |
 | Connections closed by revocation | `sum by (reason) (rate(buildkit_edge_revocations_total[$__rate_interval]))` | Live connections closed because their allocation ended, per second, by reason. released and pod_gone follow normal teardown. expired means a build outlived its certificate: raise the allocation TTL. drain is a shutdown that ran out of drain time: lengthen the drain time before the next rollout. |
-| API requests by route and status | `sum by (route, status) (rate(buildkit_http_requests_total[$__rate_interval]))` | API requests per second by matched route and HTTP status. 401 and 403 are caller access problems, 429 is rate limiting, 503 means the API is not ready. A sustained 5xx on /v1/allocations needs the controller logs. |
+| API requests by route and status | `sum by (route, status) (rate(buildkit_http_requests_total[$__rate_interval]))` | API requests per second by matched route and HTTP status. 401 is a token the controller refused, and 404 a pool or allocation the caller cannot see. The API never answers 429: throttling, a busy TokenReview and a full connection limit all show as 503, as do queue timeouts and a missing CA. A sustained 5xx on /v1/allocations needs the controller logs. |
 | API request latency | `histogram_quantile(0.95, sum by (le, route) (rate(buildkit_http_request_duration_seconds_bucket{route!="/v1/tunnel"}[$__rate_interval])))` | 95th percentile API duration until the response head, by route. The tunnel route is left out because a tunnel request lasts as long as the build. Allocation requests that wait for a worker long-poll, so a high /v1/allocations p95 can mean a queue: see the pools dashboard. |
 | Login checks by method and result | `sum by (method, result) (rate(buildkit_auth_total[$__rate_interval]))` | Bearer token checks per second. invalid is a bad or expired token, unknown_issuer is a token from an issuer you did not configure, error means the issuer's keys or the TokenReview call were unavailable. A rise in error is an outage of the identity side: see the JWKS panel. |
 | OIDC key fetches by issuer | `sum by (issuer, result) (rate(buildkit_jwks_fetch_total[$__rate_interval]))` | Fetches of each OIDC issuer's signing keys per second, by result. error means the controller cannot reach the issuer, so tokens from it stop validating once the cached keys age out. Check the issuer URL, its certificate and the controller's egress. |
@@ -102,7 +95,7 @@ File: [`edge-api.json`](../examples/grafana/edge-api.json).
 
 ### BuildKit overview
 
-File: [`overview.json`](../examples/grafana/overview.json).
+File: [`overview.json`](../../examples/grafana/overview.json).
 
 | Panel | Query | What it shows and what to do |
 |---|---|---|
@@ -110,20 +103,20 @@ File: [`overview.json`](../examples/grafana/overview.json).
 | Leaders | `sum(buildkit_leader)` | Replicas that hold the leader Lease. It must be 1. 0 for more than a couple of minutes means nothing binds claims or reconciles pools: check the controller logs and the Lease. More than 1 is a bug: report it. |
 | Leader changes in 1 hour | `sum(increase(buildkit_leader_transitions_total[1h]))` | Times a replica gained or lost the Lease in the last hour. A few after a rollout are normal. A steady flow means replicas lose the Lease to a slow API server or CPU starvation: look at Kubernetes API latency and the pods' CPU limits. |
 | CA usable | `min(buildkit_ca_valid)` | 1 when every replica loads the CA Secret and can use it. 0 means new allocations fail with ca_unavailable: check the CA Secret and the controller logs. |
-| Soonest certificate expiry (days) | `(min(buildkit_cert_not_after_seconds) - time()) / 86400` | Days until the first certificate the controller reports expires: the client CA, the internal CA, or a replica's edge certificates. Under 30 days, plan the rotation in docs/operations.md before it lapses. |
+| Soonest certificate expiry (days) | `(min(buildkit_cert_not_after_seconds) - time()) / 86400` | Days until the first certificate the controller reports expires: the client CA, the internal CA, or a replica's edge certificates. Under 30 days, plan the rotation in docs/operate/lifecycle.md before it lapses. |
 | Claims waiting | `sum(buildkit_pool_waiting{namespace=~"$namespace",pool=~"$pool"})` | Claims queued for a worker across the selected pools. Above 0 for long means demand is over scaling.max or workers start too slowly: see the pools dashboard. |
 | Allocation outcomes | `sum by (result) (rate(buildkit_allocations_total{namespace=~"$namespace",pool=~"$pool"}[$__rate_interval]))` | Allocation results per second for the selected pools. result=ok is a bound claim. Anything else is a refusal or a failure: pool_exhausted is a queue timeout (see the pools dashboard), unauthenticated and forbidden are caller access (see the edge and API dashboard), ca_unavailable needs the CA fixed. |
 | Reconcile passes | `sum by (result) (rate(buildkit_reconcile_total[$__rate_interval]))` | Pool reconcile passes per second by result. result=error means a step of the pass failed and the pass retries. Errors that persist point at the Kubernetes API: check the watch errors panel and the controller logs. |
 | Reconcile duration | `histogram_quantile(0.5, sum by (le) (rate(buildkit_reconcile_duration_seconds_bucket[$__rate_interval])))`<br>`histogram_quantile(0.95, sum by (le) (rate(buildkit_reconcile_duration_seconds_bucket[$__rate_interval])))`<br>`histogram_quantile(0.99, sum by (le) (rate(buildkit_reconcile_duration_seconds_bucket[$__rate_interval])))` | Median, 95th and 99th percentile of one pool reconcile pass. It grows with the number of pools and with API server latency. A p99 near its seconds-long buckets means the API server is slow or the controller is CPU limited. |
-| Certificate expiry by kind (days) | `(min by (kind) (buildkit_cert_not_after_seconds) - time()) / 86400` | Days left on each certificate kind, the soonest across replicas. client_ca and internal_ca are long lived, edge_serving and edge_client renew themselves. A line heading to 0 means the matching rotation did not happen: follow docs/operations.md. |
-| Kubernetes watch errors | `sum by (kind) (rate(buildkit_watch_errors_total[$__rate_interval]))` | Errors per second from the controller's Kubernetes watches and from the cache registry's pod and pool watches, by what is watched. The watch retries by itself. A flow that does not stop means the API server is unreachable or RBAC is missing: see Kubernetes API outages in docs/operations.md. |
+| Certificate expiry by kind (days) | `(min by (kind) (buildkit_cert_not_after_seconds) - time()) / 86400` | Days left on each certificate kind, the soonest across replicas. client_ca and internal_ca are long lived, edge_serving and edge_client renew themselves. A line heading to 0 means the matching rotation did not happen: follow CA rotation in docs/operate/lifecycle.md. |
+| Kubernetes watch errors | `sum by (kind) (rate(buildkit_watch_errors_total[$__rate_interval]))` | Errors per second from the controller's Kubernetes watches and from the cache registry's pod and pool watches, by what is watched. The watch retries by itself. A flow that does not stop means the API server is unreachable or RBAC is missing: see Kubernetes API outages in docs/operate/troubleshooting.md. |
 | Namespaces a watch cannot list | `max by (kind, namespace) (buildkit_watch_namespace_unlisted)` | 1 for each namespace that a pool or pod watch carries on without, because it cannot list it. Pools in that namespace do not get workers. Grant the controller access to the namespace or remove it from the configured scope. |
 | Certificate load errors and CA replacements | `sum by (cert) (increase(buildkit_cert_load_errors_total[1h]))`<br>`sum by (reason) (increase(buildkit_ca_replacements_total[1h]))` | Failures to load the CA bundle or the edge serving certificate (cert), and CA Secret creations or replacements by the leader (reason), per hour. missing is expected once at install. Anything else, or repeated load errors, means the Secrets were edited or restored from a backup: check them. |
 | Worker pod writes | `sum by (op, result) (rate(buildkit_pod_operations_total[$__rate_interval]))` | Worker pod creates, retires and deletes by the reconciler, per second, by result. conflict means the pod was already gone or replaced and is harmless. A steady error rate means the controller cannot write pods: check RBAC, quotas and admission webhooks. |
 
 ### BuildKit pools and allocations
 
-File: [`pools.json`](../examples/grafana/pools.json).
+File: [`pools.json`](../../examples/grafana/pools.json).
 
 | Panel | Query | What it shows and what to do |
 |---|---|---|
@@ -164,7 +157,7 @@ On the cache dashboard, Manifest hit ratio and Hit ratio over time say how often
 
 ### Certificate expiry
 
-The overview shows the days left on each certificate kind. The edge certificates renew themselves. The client CA and the internal CA do not: rotate them before the soonest expiry panel nears 0, using [CA rotation](operations.md#ca-rotation). Certificate load errors and CA replacements that are not `missing` mean the CA Secret was edited or restored from a backup.
+The overview shows the days left on each certificate kind. The edge certificates renew themselves. The client CA and the internal CA do not: rotate them before the soonest expiry panel nears 0, using [CA rotation](lifecycle.md#ca-rotation). Certificate load errors and CA replacements that are not `missing` mean the CA Secret was edited or restored from a backup.
 
 ### Triage after a failover
 

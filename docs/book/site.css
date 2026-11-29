@@ -1,0 +1,41 @@
+/* Wide tables (the reference pages) scroll inside the content column instead of
+   pushing the page wider than the screen. */
+.content table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+.content table td,
+.content table th {
+  vertical-align: top;
+}
+.content td code {
+  overflow-wrap: anywhere;
+}
+
+/* The version picker in the menu bar and the build line under each page (site.js). */
+.bkc-version {
+  display: inline-flex;
+  align-items: center;
+  margin-inline-end: 0.5em;
+}
+.bkc-version select {
+  font: inherit;
+  font-size: 0.85em;
+  color: var(--icons);
+  background: transparent;
+  border: 1px solid var(--theme-popup-border);
+  border-radius: 4px;
+  padding: 0.1em 0.3em;
+}
+.bkc-banner {
+  margin: 0 0 1.5em;
+  padding: 0.6em 1em;
+  border-inline-start: 4px solid var(--links);
+  background: var(--quote-bg);
+}
+.bkc-built {
+  margin-top: 3em;
+  font-size: 0.85em;
+  color: var(--icons);
+}

@@ -1,0 +1,30 @@
+name: Install mdBook
+description: >-
+  Installs the checksum-pinned mdBook and mdbook-mermaid that `cargo xtask docs`
+  runs, into a directory on PATH. Used by docs.yml and release.yml.
+runs:
+  using: composite
+  steps:
+    - name: Install checksum-pinned mdBook and mdbook-mermaid
+      shell: bash
+      env:
+        MDBOOK_VERSION: "0.5.4"
+        MDBOOK_SHA256: "3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7"
+        MERMAID_VERSION: "0.17.1"
+        MERMAID_SHA256: "9afcfa5b8463afe606d48595a7ae338564302903e626ea5b6edb8007d29393a5"
+      run: |
+        set -euo pipefail
+        bin="$RUNNER_TEMP/mdbook-bin"
+        mkdir -p "$bin"
+        cd "$RUNNER_TEMP"
+        curl -sSfL --proto =https -o mdbook.tgz \
+          "https://github.com/rust-lang/mdBook/releases/download/v${MDBOOK_VERSION}/mdbook-v${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+        echo "${MDBOOK_SHA256}  mdbook.tgz" | sha256sum -c -
+        tar -xzf mdbook.tgz -C "$bin" mdbook
+        curl -sSfL --proto =https -o mermaid.tgz \
+          "https://github.com/badboy/mdbook-mermaid/releases/download/v${MERMAID_VERSION}/mdbook-mermaid-v${MERMAID_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+        echo "${MERMAID_SHA256}  mermaid.tgz" | sha256sum -c -
+        tar -xzf mermaid.tgz -C "$bin" mdbook-mermaid
+        echo "$bin" >> "$GITHUB_PATH"
+        "$bin/mdbook" --version
+        "$bin/mdbook-mermaid" --version

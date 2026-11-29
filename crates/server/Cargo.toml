@@ -20,7 +20,7 @@ path = "src/main.rs"
 
 [features]
 # Render scenario matrix used by `cargo xtask`; not part of the production surface.
-fixtures = []
+fixtures = ["dep:schemars"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -48,6 +48,7 @@ ring = { workspace = true }
 rustls = { workspace = true, features = ["ring"] }
 rustls-pki-types = { workspace = true }
 rustls-webpki = { workspace = true }
+schemars = { workspace = true, optional = true }
 serde = { workspace = true }
 serde-saphyr = { workspace = true }
 serde_json = { workspace = true }

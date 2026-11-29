@@ -33,6 +33,8 @@ pub mod metrics;
 pub mod pods;
 pub mod pool;
 
+pub use cache::{READ_ONLY_EVENTS, READ_ONLY_PIPELINE_SOURCES, TRUSTED_EVENTS};
+
 #[cfg(test)]
 mod tests;
 

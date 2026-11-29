@@ -21,10 +21,12 @@ mod helm_verify;
 mod image;
 mod kind_all;
 mod kube;
+mod markdown;
 mod perf;
 mod proc;
 mod proxy_verify;
 mod reconcile_verify;
+mod refdoc;
 mod registry_verify;
 mod render_verify;
 mod runtime_verify;
@@ -55,8 +57,6 @@ const CRD_PATH: &str = "helm/buildkit-controller/crds/buildkitpools.yaml";
 /// chart's `crds/`: Helm installs them on first install, and an upgrade
 /// applies them by hand first.
 const CLAIM_CRD_PATH: &str = "helm/buildkit-controller/crds/buildkitclaims.yaml";
-/// Repository-relative path of the generated metrics reference.
-const METRICS_DOC_PATH: &str = "docs/metrics.md";
 
 /// Repository automation tasks.
 #[derive(Debug, Parser)]
@@ -71,7 +71,7 @@ struct Cli {
 enum Task {
     /// Print the workspace root directory.
     Root,
-    /// Write the CRD YAML into the Helm chart, the metrics reference and the dashboard panel tables into `docs/`.
+    /// Write the CRD YAML into the Helm chart and the generated reference pages into `docs/` (`docs/reference/` and the dashboard panel tables).
     Crdgen {
         /// Do not write. Exit non-zero if the file is missing or stale.
         #[arg(long)]
@@ -127,8 +127,12 @@ enum Task {
     ClaimVerify,
     /// Soak the certificate lifecycle on a throwaway kind cluster. Runs continuous builds through leaf renewals, a serving certificate swap, a leader failover, and deletion and corruption of the CA Secret.
     Soak,
-    /// Build the documentation site with mdBook into target/book/html. Fails on a broken repository link.
-    Docs,
+    /// Build the documentation site with mdBook and mdbook-mermaid into target/book/html. Fails on a broken link, include, anchor or redirect, and on a page under docs/ that SUMMARY.md does not list.
+    Docs {
+        /// What the site is built from: `main`, or a release tag such as v0.5.0. Sets the repository links, the site URL and the version shown on each page.
+        #[arg(long = "ref", default_value = "main")]
+        git_ref: String,
+    },
     /// Install the chart behind Envoy Gateway with PROXY protocol on, on a throwaway kind cluster, and check that the logs and the per-address caps see client addresses, that a build through the edge works, and that an untrusted pod cannot forge its address.
     ProxyVerify,
     /// Run the end-to-end suite on a kind cluster, exposed through Envoy Gateway. Covers chart install, the Gateway API routes, OIDC and `TokenReview`, builds, an external registry cache, the built-in cache registry for trusted and untrusted callers, the v0.1.0 volume sweep, queueing, a long poll, multi-platform builds and the Envoy extras.
@@ -154,7 +158,7 @@ enum Task {
         #[arg(long, default_value_t = 0)]
         jobs: usize,
     },
-    /// Measure the plan's efficiency targets on a throwaway kind cluster: allocation latency, edge connect overhead, edge throughput, idle RSS and idle API requests. Method in docs/performance.md.
+    /// Measure the plan's efficiency targets on a throwaway kind cluster: allocation latency, edge connect overhead, edge throughput, idle RSS and idle API requests. Method in docs/explanation/performance.md.
     Perf {
         /// Run the in-process loopback benchmark (no kind, no Docker) instead of the kind rig.
         #[arg(long)]
@@ -260,12 +264,11 @@ fn crdgen(check: bool) -> Result<()> {
     write_or_check(CRD_PATH, &pool, check)?;
     let claim = render_crd(&buildkit_controller_api::claim::crd())?;
     write_or_check(CLAIM_CRD_PATH, &claim, check)?;
-    write_or_check(
-        METRICS_DOC_PATH,
-        &buildkit_controller::metrics_doc::render_markdown(),
-        check,
-    )?;
-    write_or_check(dashboards::DOC_PATH, &dashboards::render_doc()?, check)
+    for page in refdoc::PAGES {
+        write_or_check(page.path, &(page.render)()?, check)
+            .with_context(|| format!("{} is generated from {}", page.path, page.source))?;
+    }
+    Ok(())
 }
 
 fn write_or_check(rel: &str, want: &str, check: bool) -> Result<()> {
@@ -435,7 +438,7 @@ fn main() -> Result<()> {
         Task::DrainVerify { long } => drain_verify(long),
         Task::ClaimVerify => claim_verify(),
         Task::Soak => soak(),
-        Task::Docs => docs(),
+        Task::Docs { git_ref } => docs(&git_ref),
         Task::ProxyVerify => proxy_verify(),
         Task::E2e => e2e(),
         Task::TunnelVerify { idle_secs } => tunnel_verify(idle_secs),
