@@ -107,14 +107,18 @@ pub(crate) fn docs() -> Result<()> {
     Ok(())
 }
 
-/// Byte ranges and text of the inline link targets on one line.
+/// Byte ranges and text of the inline link targets on one line. Text inside
+/// inline code spans is not a link.
 fn link_targets(line: &str) -> Vec<(std::ops::Range<usize>, &str)> {
+    let spans = crate::markdown::code_spans(line);
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(i) = line[from..].find("](") {
         let start = from + i + 2;
         let len = line[start..].find([')', ' ']).unwrap_or(line.len() - start);
-        out.push((start..start + len, &line[start..start + len]));
+        if !spans.iter().any(|s| s.contains(&(from + i))) {
+            out.push((start..start + len, &line[start..start + len]));
+        }
         from = start + len;
     }
     out
@@ -315,6 +319,13 @@ mod tests {
         let got = rewrite(text, Path::new("operate/lifecycle.md"), &book(), exists).unwrap();
         assert!(got.starts_with("```md\n[a](missing.md)\n```\n"));
         assert!(got.ends_with("blob/main/LICENSE)\n"));
+    }
+
+    #[test]
+    fn inline_code_is_not_a_link() {
+        let line = "`^[a-z]([-a-z0-9]*[a-z0-9])?$` and ``a`](b)`` then [x](y.md)";
+        let got: Vec<&str> = link_targets(line).into_iter().map(|(_, t)| t).collect();
+        assert_eq!(got, ["y.md"]);
     }
 
     #[test]

@@ -21,10 +21,12 @@ mod helm_verify;
 mod image;
 mod kind_all;
 mod kube;
+mod markdown;
 mod perf;
 mod proc;
 mod proxy_verify;
 mod reconcile_verify;
+mod refdoc;
 mod registry_verify;
 mod render_verify;
 mod runtime_verify;
@@ -55,8 +57,6 @@ const CRD_PATH: &str = "helm/buildkit-controller/crds/buildkitpools.yaml";
 /// chart's `crds/`: Helm installs them on first install, and an upgrade
 /// applies them by hand first.
 const CLAIM_CRD_PATH: &str = "helm/buildkit-controller/crds/buildkitclaims.yaml";
-/// Repository-relative path of the generated metrics reference.
-const METRICS_DOC_PATH: &str = "docs/reference/metrics.md";
 
 /// Repository automation tasks.
 #[derive(Debug, Parser)]
@@ -71,7 +71,7 @@ struct Cli {
 enum Task {
     /// Print the workspace root directory.
     Root,
-    /// Write the CRD YAML into the Helm chart, the metrics reference and the dashboard panel tables into `docs/`.
+    /// Write the CRD YAML into the Helm chart and the generated reference pages into `docs/` (`docs/reference/` and the dashboard panel tables).
     Crdgen {
         /// Do not write. Exit non-zero if the file is missing or stale.
         #[arg(long)]
@@ -260,12 +260,11 @@ fn crdgen(check: bool) -> Result<()> {
     write_or_check(CRD_PATH, &pool, check)?;
     let claim = render_crd(&buildkit_controller_api::claim::crd())?;
     write_or_check(CLAIM_CRD_PATH, &claim, check)?;
-    write_or_check(
-        METRICS_DOC_PATH,
-        &buildkit_controller::metrics_doc::render_markdown(),
-        check,
-    )?;
-    write_or_check(dashboards::DOC_PATH, &dashboards::render_doc()?, check)
+    for page in refdoc::PAGES {
+        write_or_check(page.path, &(page.render)()?, check)
+            .with_context(|| format!("{} is generated from {}", page.path, page.source))?;
+    }
+    Ok(())
 }
 
 fn write_or_check(rel: &str, want: &str, check: bool) -> Result<()> {
