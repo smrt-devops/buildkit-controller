@@ -75,11 +75,22 @@ impl ClientError {
 }
 
 /// Client for the buildkit-controller HTTP API.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     base: String,
     token: String,
+}
+
+/// Prints `<redacted>` for the bearer token, so logging a client never leaks it.
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("http", &self.http)
+            .field("base", &self.base)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Client {
@@ -226,5 +237,19 @@ impl Client {
             retry_after,
             message,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_the_token() {
+        let c = Client::new("https://bk.example.com", "SECRET-TOKEN-123", None).unwrap();
+        let s = format!("{c:?}");
+        assert!(!s.contains("SECRET-TOKEN-123"), "{s}");
+        assert!(s.contains("token: \"<redacted>\""), "{s}");
+        assert!(s.contains("https://bk.example.com"), "{s}");
     }
 }

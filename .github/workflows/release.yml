@@ -142,6 +142,8 @@ jobs:
       packages: write
     outputs:
       digest: ${{ steps.manifest.outputs.digest }}
+      digest-amd64: ${{ steps.manifest.outputs.digest-amd64 }}
+      digest-arm64: ${{ steps.manifest.outputs.digest-arm64 }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -161,19 +163,32 @@ jobs:
         name: Create multi-arch index under a pending tag
         working-directory: digests
         env:
-          SHA: ${{ github.sha }}
+          # The run id keeps two runs on one commit (an rc tag and the release tag) from
+          # writing and reading the same tag, which would cross their digests.
+          PENDING: pending-${{ github.sha }}-${{ github.run_id }}
         run: |
           set -euo pipefail
           # shellcheck disable=SC2046
-          docker buildx imagetools create -t "${IMAGE}:pending-${SHA}" \
+          docker buildx imagetools create -t "${IMAGE}:${PENDING}" \
             $(printf "${IMAGE}@sha256:%s " *)
-          digest="$(docker buildx imagetools inspect "${IMAGE}:pending-${SHA}" --format '{{json .Manifest}}' | jq -r .digest)"
+          digest="$(docker buildx imagetools inspect "${IMAGE}:${PENDING}" --format '{{json .Manifest}}' | jq -r .digest)"
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          # A node runs a per-platform manifest, so those are what get scanned and attested.
+          for arch in amd64 arm64; do
+            d="$(docker buildx imagetools inspect "${IMAGE}:${PENDING}" --format '{{json .Manifest}}' |
+              jq -r --arg a "$arch" '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a) | .digest')"
+            case "$d" in sha256:????????????????????????????????????????????????????????????????) ;; *) echo "::error::no linux/$arch digest in the index"; exit 1 ;; esac
+            echo "digest-${arch}=${d}" >> "$GITHUB_OUTPUT"
+          done
 
   scan:
-    name: Scan the unsigned digest
+    name: Scan the unsigned digest (${{ matrix.arch }})
     needs: index
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix:
+        arch: [amd64, arm64]
     permissions:
       contents: read
       packages: read # no OIDC token and no write scope next to the scanner
@@ -197,7 +212,7 @@ jobs:
           tar -xzf trivy.tgz trivy
       - name: Fail on fixable critical vulnerabilities
         env:
-          DIGEST: ${{ needs.index.outputs.digest }}
+          DIGEST: ${{ needs.index.outputs[format('digest-{0}', matrix.arch)] }}
         run: ./trivy image --severity CRITICAL --ignore-unfixed --exit-code 1 "${IMAGE}@${DIGEST}"
       - name: Install checksum-pinned syft
         run: |
@@ -207,18 +222,21 @@ jobs:
           tar -xzf syft.tgz syft
       - name: Generate SBOM (syft, reads the cargo-auditable section)
         env:
-          DIGEST: ${{ needs.index.outputs.digest }}
-        run: ./syft "${IMAGE}@${DIGEST}" -o spdx-json=sbom.spdx.json
+          DIGEST: ${{ needs.index.outputs[format('digest-{0}', matrix.arch)] }}
+          ARCH: ${{ matrix.arch }}
+        run: ./syft "${IMAGE}@${DIGEST}" -o "spdx-json=sbom-${ARCH}.spdx.json"
       - name: Check the SBOM lists Rust crates
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          n="$(jq '[.packages[] | select(.externalRefs[]?.referenceLocator | strings | startswith("pkg:cargo/"))] | length' sbom.spdx.json)"
+          n="$(jq '[.packages[] | select(.externalRefs[]?.referenceLocator | strings | startswith("pkg:cargo/"))] | length' "sbom-${ARCH}.spdx.json")"
           echo "cargo packages in SBOM: $n"
           [ "$n" -gt 50 ]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sbom
-          path: sbom.spdx.json
+          name: sbom-${{ matrix.arch }}
+          path: sbom-${{ matrix.arch }}.spdx.json
           if-no-files-found: error
           retention-days: 1
 
@@ -244,11 +262,17 @@ jobs:
         run: cosign sign --yes --recursive "${IMAGE}@${DIGEST}"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: sbom
-      - name: Attach SBOM as a signed attestation
+          pattern: sbom-*
+          merge-multiple: true
+      # Each SBOM describes one platform image, so it is attested on that platform's digest.
+      - name: Attach each platform SBOM as a signed attestation
         env:
-          DIGEST: ${{ needs.index.outputs.digest }}
-        run: cosign attest --yes --type spdxjson --predicate sbom.spdx.json "${IMAGE}@${DIGEST}"
+          DIGEST_AMD64: ${{ needs.index.outputs.digest-amd64 }}
+          DIGEST_ARM64: ${{ needs.index.outputs.digest-arm64 }}
+        run: |
+          set -euo pipefail
+          cosign attest --yes --type spdxjson --predicate sbom-amd64.spdx.json "${IMAGE}@${DIGEST_AMD64}"
+          cosign attest --yes --type spdxjson --predicate sbom-arm64.spdx.json "${IMAGE}@${DIGEST_ARM64}"
       - name: SLSA build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -293,9 +317,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
-        with:
-          version: v4.3.2
+      # Same checksum-pinned helm as the chart job in rust.yml: this job holds the release credentials.
+      - name: Install checksum-pinned helm
+        env:
+          HELM_VERSION: "4.2.4"
+          HELM_SHA256: "c306b46f719b0a4da32d0f78ee21bf90ce8d602f15b22ab753f0674d1670a7f3"
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -sSfL --proto =https -o helm.tgz "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  helm.tgz" | sha256sum -c -
+          tar -xzf helm.tgz --strip-components=1 linux-amd64/helm
+          sudo install -m 0755 helm /usr/local/bin/helm
+          helm version --short
       - name: helm package
         env:
           REF_NAME: ${{ github.ref_name }}

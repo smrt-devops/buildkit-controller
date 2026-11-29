@@ -178,7 +178,8 @@ impl Front {
 
     /// Create `claim`, or find the claim of the same name (the same key) that
     /// an earlier `POST` created: `Ok(None)` when created. Another caller's
-    /// claim is [`AllocError::Forbidden`] and reveals nothing about it.
+    /// claim is [`AllocError::NotFound`], as `GET` answers for it, and reveals
+    /// nothing about it.
     async fn create_or_find(
         &self,
         who: &Identity,
@@ -193,7 +194,7 @@ impl Front {
                 let c = match self.owned(who, &id, sub).await {
                     // Deleted since the create: the client's next try makes it anew.
                     Err(AllocError::NotFound) => return Err(AllocError::UpstreamError),
-                    r => r?,
+                    r => r.map_err(hide_owner)?,
                 };
                 if c.spec.pool_ref != pool {
                     return Err(AllocError::InvalidRequest(
@@ -402,7 +403,8 @@ impl Front {
     /// any caller can name random ids, so a miss must cost no API call. A
     /// claim created on another replica a moment ago may not be in the store
     /// yet, so a miss waits up to [`MISS_WAIT`] for the watch to deliver it.
-    /// `sub` was opened before the store was read.
+    /// Another caller's claim is [`AllocError::Forbidden`], answered after the
+    /// same wait. `sub` was opened before the store was read.
     async fn owned(
         &self,
         who: &Identity,
@@ -412,7 +414,8 @@ impl Front {
         if id.parse::<AllocId>().is_err() {
             return Err(AllocError::NotFound);
         }
-        let c = self.arriving(id, sub).await?;
+        let deadline = Instant::now() + MISS_WAIT;
+        let c = self.arriving(id, deadline, sub).await?;
         let owner = claims::caller(&c, &self.namespace).map(|c| c.owner);
         if owner.as_deref().map(str::as_bytes) != Some(who.owner().as_bytes()) {
             warn!(
@@ -420,6 +423,12 @@ impl Front {
                 result = "forbidden",
                 "allocation refused to another identity"
             );
+            // Answer when a miss would, so the time taken does not tell
+            // another caller that the id is live.
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => {}
+                () = self.stopping.cancelled() => return Err(AllocError::UpstreamError),
+            }
             return Err(AllocError::Forbidden);
         }
         Ok(c)
@@ -429,15 +438,15 @@ impl Front {
         self.claims.get(&ObjectRef::new(id).within(&self.namespace))
     }
 
-    /// The stored claim `id`, waiting up to [`MISS_WAIT`] for it to arrive:
+    /// The stored claim `id`, waiting until `deadline` for it to arrive:
     /// [`AllocError::NotFound`] if it does not. A replica that starts stopping
     /// answers [`AllocError::UpstreamError`] instead, so the client asks another.
     async fn arriving(
         &self,
         id: &str,
+        deadline: Instant,
         sub: &mut ClaimSubscription,
     ) -> Result<Arc<BuildKitClaim>, AllocError> {
-        let deadline = Instant::now() + MISS_WAIT;
         loop {
             if let Some(c) = self.stored(id) {
                 return Ok(c);
@@ -472,7 +481,10 @@ impl Front {
                 () = self.stopping.cancelled() => return c,
                 ev = sub.recv() => match ev {
                     None => return c,
-                    Some(ClaimEvent::Apply(x) | ClaimEvent::Delete(x)) if x.metadata.name.as_deref() != Some(id) => {}
+                    // A tenant claim of the same name in another namespace is another claim.
+                    Some(ClaimEvent::Apply(x) | ClaimEvent::Delete(x))
+                        if x.metadata.name.as_deref() != Some(id)
+                            || x.metadata.namespace.as_deref() != Some(self.namespace.as_str()) => {}
                     Some(ClaimEvent::Delete(_)) => return None,
                     Some(_) => {}
                 },
@@ -562,6 +574,7 @@ impl Front {
             AllocError::InvalidRequest("publicKey must be a PEM SPKI ECDSA P-256 key".into())
         })?;
         let id = key_alloc_id(&key).ok_or(AllocError::Internal)?;
+        self.room_for(who, req, id.as_str())?;
         let mut c = BuildKitClaim::new(
             id.as_str(),
             BuildKitClaimSpec {
@@ -595,6 +608,27 @@ impl Front {
         }
         c.metadata.annotations = Some(annotations);
         Ok(c)
+    }
+
+    /// Refuse a new claim, with the retryable 503 `pool_exhausted`, when its
+    /// caller already holds or waits for [`claims::MAX_OPEN_PER_OWNER`] claims
+    /// of the pool. The claim `id` itself, made by an earlier try with the same
+    /// key, never counts, so a retry is answered as before.
+    fn room_for(
+        &self,
+        who: &Identity,
+        req: &CreateAllocationRequest,
+        id: &str,
+    ) -> Result<(), AllocError> {
+        let key = (req.namespace.clone(), req.pool.clone());
+        let all = self.claims.state();
+        let cap = claims::MAX_OPEN_PER_OWNER;
+        if claims::open_of(&all, &self.namespace, &who.owner(), &key, id) >= cap {
+            return Err(AllocError::PoolExhausted(format!(
+                "the caller already holds or waits for {cap} allocations of this pool, the most it may"
+            )));
+        }
+        Ok(())
     }
 
     fn lookup(
@@ -632,8 +666,9 @@ fn pending(id: &str, position: Option<u32>) -> Outcome {
     })
 }
 
-/// `GET` and `DELETE` answer 404 for another caller's allocation, as for
-/// one that does not exist, so a leaked id tells nobody else whether it is live.
+/// `GET`, `DELETE` and a `POST` with its key answer 404 for another caller's
+/// allocation, as for one that does not exist, so a leaked id or key tells
+/// nobody else whether it is live.
 fn hide_owner(e: AllocError) -> AllocError {
     match e {
         AllocError::Forbidden => AllocError::NotFound,

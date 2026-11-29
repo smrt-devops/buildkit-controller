@@ -19,11 +19,13 @@ async function run() {
   const dirs = L.parseList(gha.getState('dirs'));
   const builder = gha.getState('builder');
   const api = gha.getState('api');
-  const ca = gha.getState('ca') || undefined;
+  const caFile = gha.getState('ca-file');
   let failed = false;
   try {
+    let ca;
+    try { ca = L.readCaFile(caFile); } catch (e) { gha.warning(`CA file: ${e.message}`); }
     if (builder) spawnSync('docker', ['buildx', 'rm', '--force', builder], { encoding: 'utf8' });
-    try { L.stopForwarder(gha.getState('forwarder')); } catch (e) { gha.warning(`tunnel forwarder: ${e.message}`); }
+    try { L.stopForwarder(gha.getState('forwarder'), gha.getState('forwarder-id')); } catch (e) { gha.warning(`tunnel forwarder: ${e.message}`); }
     printForwarderLog(gha.getState('forwarder-log'));
     if (ids.length) {
       const aud = gha.getState('audience');
@@ -37,6 +39,7 @@ async function run() {
     gha.warning(e.message);
   } finally {
     for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+    if (caFile) fs.rmSync(caFile, { force: true });
   }
   if (failed) gha.warning('some allocations were not released; they drain at expiresAt');
 }

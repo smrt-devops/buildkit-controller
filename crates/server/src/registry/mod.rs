@@ -89,6 +89,7 @@ pub async fn run(args: RegistryArgs, shutdown: CancellationToken) -> anyhow::Res
     let limits = StoreLimits {
         max_blob: args.max_blob_size,
         max_upload_bytes: args.max_upload_size,
+        max_size: args.max_size,
     };
     let Some(store) = open_store(os, limits, args.store_url.parts(), &store_ready, &shutdown).await
     else {

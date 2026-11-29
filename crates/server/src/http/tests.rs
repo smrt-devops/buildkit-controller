@@ -1167,6 +1167,29 @@ async fn idle_after_tls_is_closed_for_h1_and_h2() {
     stop.cancel();
 }
 
+/// The status of one keep-alive `GET path` on an HTTP/1.1 connection, which
+/// stays open for the next request unless the answer closes it.
+async fn status_on(s: &mut tokio_rustls::client::TlsStream<TcpStream>, path: &str) -> u16 {
+    s.write_all(format!("GET {path} HTTP/1.1\r\nhost: api.test\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_eq!(s.read(&mut b).await.unwrap(), 1, "closed mid-head");
+        head.push(b[0]);
+    }
+    let head = String::from_utf8(head).unwrap().to_lowercase();
+    let len: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .map_or(0, |v| v.trim().parse().unwrap());
+    s.read_exact(&mut vec![0u8; len]).await.unwrap();
+    head[9..12].parse().unwrap()
+}
+
+/// A connection past its first request holds its slot; a newer connection's
+/// first request is answered 503 until that slot frees.
 #[tokio::test]
 async fn connection_cap_is_enforced() {
     let (k, c) = serving("api.test");
@@ -1175,12 +1198,20 @@ async fn connection_cap_is_enforced() {
         ..Limits::default()
     };
     let (addr, _tx, stop) = spawn_api_with(Fake::new(Next::Bound), Some(k), limits).await;
-    let first = dial(addr, &c).await.unwrap();
-    assert!(dial(addr, &c).await.is_err(), "second connection refused");
+    let h1 = [&b"http/1.1"[..]];
+    let mut first = dial_alpn(addr, &c, &h1).await.unwrap();
+    assert_eq!(status_on(&mut first, "/v1/pools").await, 401);
+    let mut second = dial_alpn(addr, &c, &h1).await.unwrap();
+    assert_eq!(
+        status_on(&mut second, "/v1/pools").await,
+        503,
+        "second connection refused"
+    );
     drop(first);
     let again = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if dial(addr, &c).await.is_ok() {
+            let mut s = dial_alpn(addr, &c, &h1).await.unwrap();
+            if status_on(&mut s, "/v1/pools").await == 401 {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1202,17 +1233,31 @@ async fn per_address_connection_cap_is_enforced() {
         ..Limits::default()
     };
     let (addr, _tx, stop) = spawn_api_with(Fake::new(Next::Bound), Some(k), limits).await;
-    let first = dial(addr, &c).await.unwrap();
-    let _second = dial(addr, &c).await.unwrap();
-    assert!(dial(addr, &c).await.is_err(), "third connection refused");
+    let h1 = [&b"http/1.1"[..]];
+    let mut first = dial_alpn(addr, &c, &h1).await.unwrap();
+    let mut second = dial_alpn(addr, &c, &h1).await.unwrap();
+    for s in [&mut first, &mut second] {
+        assert_eq!(status_on(s, "/v1/pools").await, 401);
+    }
+    let mut third = dial_alpn(addr, &c, &h1).await.unwrap();
+    assert_eq!(
+        status_on(&mut third, "/v1/pools").await,
+        503,
+        "third connection refused"
+    );
     drop(first);
     let again = tokio::time::timeout(Duration::from_secs(3), async {
-        while dial(addr, &c).await.is_err() {
+        loop {
+            let mut s = dial_alpn(addr, &c, &h1).await.unwrap();
+            if status_on(&mut s, "/v1/pools").await == 401 {
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await;
     assert!(again.is_ok(), "slot freed after the first closed");
+    drop(second);
     stop.cancel();
 }
 
@@ -1495,14 +1540,17 @@ async fn per_address_cap_counts_the_proxy_source() {
     let (addr, c, _m, stop) = spawn_proxied(&["127.0.0.0/8"], limits).await;
     let a = "192.0.2.7:1000".parse().unwrap();
     let b = "192.0.2.8:1000".parse().unwrap();
-    let _held = dial_prefixed(addr, &c, &proxy_header(a)).await.unwrap();
+    let mut held = dial_prefixed(addr, &c, &proxy_header(a)).await.unwrap();
+    assert_eq!(status_on(&mut held, "/peer").await, 200);
     let mut other = dial_prefixed(addr, &c, &proxy_header(b))
         .await
         .expect("another client behind the same gateway address gets a slot");
     assert_eq!(peer_seen(&mut other).await, "192.0.2.8:1000");
     let again = "192.0.2.7:2000".parse().unwrap();
-    assert!(
-        dial_prefixed(addr, &c, &proxy_header(again)).await.is_err(),
+    let mut over = dial_prefixed(addr, &c, &proxy_header(again)).await.unwrap();
+    assert_eq!(
+        status_on(&mut over, "/peer").await,
+        503,
         "the first client's second connection is over its cap"
     );
     stop.cancel();

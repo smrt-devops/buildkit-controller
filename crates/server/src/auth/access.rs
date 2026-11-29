@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::Identity;
+use super::{Identity, claim_text};
 
 const MAX_RULES: usize = 64;
 const MAX_CLAIMS: usize = 16;
@@ -181,11 +181,11 @@ fn matches(rule: &AccessRule, who: &Identity, pool_namespace: &str) -> bool {
 
 fn claim_matches(value: Option<&Value>, pattern: &str) -> bool {
     match value {
-        Some(Value::String(s)) => text_matches(pattern, s),
         Some(Value::Array(items)) => items
             .iter()
-            .any(|v| v.as_str().is_some_and(|s| text_matches(pattern, s))),
-        _ => false,
+            .any(|v| claim_text(v).is_some_and(|s| text_matches(pattern, &s))),
+        Some(v) => claim_text(v).is_some_and(|s| text_matches(pattern, &s)),
+        None => false,
     }
 }
 
@@ -361,7 +361,8 @@ mod tests {
             (&[("groups", "ops")], true),
             (&[("groups", "o*")], true),
             (&[("groups", "admin")], false),
-            (&[("run_attempt", "1")], false),
+            (&[("run_attempt", "1")], true),
+            (&[("run_attempt", "2")], false),
             (&[("nested", "*b*")], false),
             (&[("missing", "x*")], false),
             (
@@ -383,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn presence_claim_needs_a_pinned_claim_and_a_non_empty_string() {
+    fn presence_claim_needs_a_pinned_claim_and_a_non_empty_value() {
         let r = [("repository_owner_id", "1"), ("repo_property_domain", "*")];
         let rules = AccessRules::new(vec![rule(&r)]).unwrap();
         let tok = |owner: &str, extra: Value| {
@@ -396,14 +397,16 @@ mod tests {
         let domain = |v: Value| tok("1", json!({"repo_property_domain": v}));
         assert!(rules.allows(&domain(json!("payments")), "ci"));
         assert!(rules.allows(&domain(json!(["", "payments"])), "ci"));
+        // A boolean or number has text, so it is present.
+        for v in [json!(1), json!(true), json!(false), json!([1])] {
+            assert!(rules.allows(&domain(v.clone()), "ci"), "{v}");
+        }
         for v in [
             json!(""),
             json!([""]),
-            json!(1),
-            json!(true),
             json!(null),
             json!({"a": "b"}),
-            json!([1]),
+            json!([null]),
         ] {
             assert!(!rules.allows(&domain(v.clone()), "ci"), "{v}");
         }
@@ -476,9 +479,35 @@ mod tests {
         }
         let rules = AccessRules::new(vec![r]).unwrap();
         assert!(!rules.allows(&tok("1", json!("payments")), "ci"));
-        // An excluded claim that is absent or not a string excludes nothing.
+        // An excluded claim that is absent excludes nothing.
         let rules = AccessRules::new(vec![excluding(&[("other", &["x"])])]).unwrap();
         assert!(rules.allows(&tok("1", json!("payments")), "ci"));
+    }
+
+    #[test]
+    fn exclude_and_claims_read_booleans_and_numbers_as_text() {
+        let tok = |d: Value| {
+            oidc(
+                GH,
+                json!({"repository_owner_id": 1, "repo_property_domain": "web", "d": d}),
+            )
+        };
+        // A boolean or number claim is excluded by its text form.
+        let rules = AccessRules::new(vec![excluding(&[("d", &["true"])])]).unwrap();
+        assert!(!rules.allows(&tok(json!(true)), "ci"));
+        assert!(rules.allows(&tok(json!(false)), "ci"));
+        assert!(!rules.allows(&tok(json!(["x", true])), "ci"));
+        let rules = AccessRules::new(vec![excluding(&[("d", &["4*"])])]).unwrap();
+        assert!(!rules.allows(&tok(json!(42)), "ci"));
+        assert!(!rules.allows(&tok(json!(4.5)), "ci"));
+        // The numeric repository_owner_id matches the claims entry "1".
+        assert!(rules.allows(&tok(json!(7)), "ci"));
+        let other = json!({"repository_owner_id": 2, "repo_property_domain": "web"});
+        assert!(!rules.allows(&oidc(GH, other), "ci"));
+        // Objects and null are not text and exclude nothing.
+        let rules = AccessRules::new(vec![excluding(&[("d", &["*x*"])])]).unwrap();
+        assert!(rules.allows(&tok(json!({"x": "x"})), "ci"));
+        assert!(rules.allows(&tok(json!(null)), "ci"));
     }
 
     #[test]

@@ -9,13 +9,15 @@
 //!    verification. Anything else is answered 401 locally.
 //! 2. [`ReviewCache`]: a definitive answer is reused for a few seconds, keyed by
 //!    the token's SHA-256 (never the token itself).
-//! 3. [`ReviewSlots`] bound reviews in flight and per second, and a per-address
-//!    cap (IPv6 peers grouped at /56, see [`review_peer`]) keeps one client from
-//!    holding every slot. Over any bound the caller gets 503 `upstream_error` with
+//! 3. [`ReviewSlots`] bound reviews in flight and per second. Per-address caps
+//!    on reviews in flight and per second ([`PeerRates`]), with IPv6 peers grouped
+//!    at /56 (see [`review_peer`]), keep one client from holding every slot or
+//!    spending the whole rate. Over any bound the caller gets 503 `upstream_error` with
 //!    `Retry-After` instead of a queued API call.
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -46,6 +48,12 @@ pub const DEFAULT_MAX_REVIEWS_PER_IP: usize = 4;
 /// `TokenReview` calls a second. Legitimate callers reuse a token for its
 /// cache lifetime, so this is far above their need and far below what a flood could send.
 const REVIEWS_PER_SEC: u32 = 50;
+/// `TokenReview` calls a second for one client address (burst the same), a
+/// tenth of [`REVIEWS_PER_SEC`]. A pod reviews each token once per
+/// [`REVIEW_CACHE_TTL`], so this serves 50 pods behind one address.
+const PEER_REVIEWS_PER_SEC: u32 = REVIEWS_PER_SEC / 10;
+/// Client addresses tracked by the per-address rate.
+const PEER_ENTRIES: usize = 4096;
 /// Minimum gap between two sweeps of expired entries.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 /// Username prefix of every service-account token (`system:serviceaccount:<ns>:<name>`).
@@ -186,17 +194,17 @@ pub(crate) fn token_key(token: &str) -> [u8; 32] {
 /// fill only their own map and never evict or crowd out a cached identity.
 #[derive(Default)]
 pub(crate) struct ReviewCache {
-    positive: Mutex<Bounded<Identity>>,
-    negative: Mutex<Bounded<&'static str>>,
+    positive: Mutex<Bounded<[u8; 32], Identity>>,
+    negative: Mutex<Bounded<[u8; 32], &'static str>>,
 }
 
 /// Entries that expire, at most `cap` of them.
-struct Bounded<T> {
-    entries: HashMap<[u8; 32], (Instant, T)>,
+struct Bounded<K, T> {
+    entries: HashMap<K, (Instant, T)>,
     last_sweep: Option<Instant>,
 }
 
-impl<T> Default for Bounded<T> {
+impl<K, T> Default for Bounded<K, T> {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
@@ -205,15 +213,15 @@ impl<T> Default for Bounded<T> {
     }
 }
 
-impl<T: Clone> Bounded<T> {
-    fn get(&self, key: &[u8; 32], now: Instant) -> Option<T> {
+impl<K: Hash + Eq, T: Clone> Bounded<K, T> {
+    fn get(&self, key: &K, now: Instant) -> Option<T> {
         let (until, v) = self.entries.get(key)?;
         (now < *until).then(|| v.clone())
     }
 
     /// Inserts unless full. A full map is swept of expired entries at most once
     /// per [`SWEEP_INTERVAL`]; if that frees nothing, the entry is not cached.
-    fn put(&mut self, cap: usize, key: [u8; 32], v: T, until: Instant, now: Instant) {
+    fn put(&mut self, cap: usize, key: K, v: T, until: Instant, now: Instant) {
         if self.entries.len() >= cap && !self.entries.contains_key(&key) {
             if self
                 .last_sweep
@@ -291,36 +299,87 @@ pub(crate) struct ReviewSlots {
     rate: Bucket,
 }
 
-/// A token bucket: `per_sec` tokens a second, at most `burst` saved up.
+/// A token bucket shared by every caller.
 struct Bucket {
-    per_sec: f64,
-    burst: f64,
+    rate: Rate,
     /// Tokens, and when they were counted.
     state: Mutex<(f64, Option<Instant>)>,
 }
 
-impl Bucket {
+/// `per_sec` tokens a second, at most `burst` saved up.
+struct Rate {
+    per_sec: f64,
+    burst: f64,
+}
+
+impl Rate {
     fn new(per_sec: f64) -> Self {
-        let burst = per_sec.max(1.0);
         Self {
             per_sec,
-            burst,
-            state: Mutex::new((burst, None)),
+            burst: per_sec.max(1.0),
         }
+    }
+
+    /// Refills `state` (tokens, and when they were counted) up to `now` and
+    /// takes one token if there is one.
+    fn take(&self, state: &mut (f64, Option<Instant>), now: Instant) -> bool {
+        let (tokens, at) = *state;
+        let earned = at.map_or(0.0, |t| now.duration_since(t).as_secs_f64() * self.per_sec);
+        let tokens = (tokens + earned).min(self.burst);
+        let ok = tokens >= 1.0;
+        *state = (if ok { tokens - 1.0 } else { tokens }, Some(now));
+        ok
+    }
+}
+
+impl Bucket {
+    fn new(per_sec: f64) -> Self {
+        let rate = Rate::new(per_sec);
+        let state = Mutex::new((rate.burst, None));
+        Self { rate, state }
     }
 
     /// Takes one token if there is one.
     fn take(&self, now: Instant) -> bool {
-        let mut s = lock(&self.state);
-        let (tokens, at) = *s;
-        let earned = at.map_or(0.0, |t| now.duration_since(t).as_secs_f64() * self.per_sec);
-        let tokens = (tokens + earned).min(self.burst);
-        if tokens < 1.0 {
-            *s = (tokens, Some(now));
-            return false;
+        self.rate.take(&mut lock(&self.state), now)
+    }
+}
+
+/// A token bucket of [`PEER_REVIEWS_PER_SEC`] for each client address.
+///
+/// The in-flight cap alone does not bound one address: forged reviews fail in
+/// about a millisecond, so a few slots would spend the whole global rate. An
+/// address with no entry has a full bucket, so an entry is dropped once it has
+/// refilled. With [`PEER_ENTRIES`] addresses mid-refill, a new address is not
+/// tracked and only the global rate bounds it.
+pub(crate) struct PeerRates {
+    rate: Rate,
+    peers: Mutex<Bounded<IpAddr, (f64, Option<Instant>)>>,
+}
+
+impl PeerRates {
+    pub(crate) fn new() -> Self {
+        Self {
+            rate: Rate::new(f64::from(PEER_REVIEWS_PER_SEC)),
+            peers: Mutex::default(),
         }
-        *s = (tokens - 1.0, Some(now));
-        true
+    }
+
+    /// Takes one review of `peer`'s share if it has one left.
+    pub(crate) fn take(&self, peer: IpAddr, now: Instant) -> bool {
+        let mut peers = lock(&self.peers);
+        let mut state = peers.get(&peer, now).unwrap_or((self.rate.burst, None));
+        let ok = self.rate.take(&mut state, now);
+        // The entry expires when the bucket is full again, like no entry at all.
+        let to_full = (self.rate.burst - state.0) / self.rate.per_sec;
+        peers.put(
+            PEER_ENTRIES,
+            peer,
+            state,
+            now + Duration::from_secs_f64(to_full),
+            now,
+        );
+        ok
     }
 }
 

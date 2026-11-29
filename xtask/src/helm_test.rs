@@ -128,6 +128,163 @@ fn helm(root: &Path, sub: &str, values: &Path) -> Result<std::process::Output> {
     c.arg("-f").arg(values).output().context("running helm")
 }
 
+/// Every schema field of the shipped CRDs, one path per line. `helm template` cannot
+/// `lookup` a cluster, so [`crd_guard_cases`] drives `bkc.crdCheck` directly. This file
+/// pins the fields the guard was last reviewed against: when a CRD gains one, the test
+/// fails until someone adds a probe to `bkc.crdCheck` and runs `--update`.
+const CRD_FIELDS: &str = "xtask/fixtures/helm-test/crd-fields.txt";
+/// The shipped CRD files, and the `bkc.crdCheck` probes as JSON pointers below
+/// `spec.properties`.
+const CRDS: [&str; 2] = ["buildkitpools", "buildkitclaims"];
+const POOL_PROBES: [&str; 3] = [
+    "/access/properties/rules/items/properties/oidc/properties/exclude",
+    "/network/properties/egress/properties/allowHosts",
+    "/workers/properties/cache/properties/writers/items/properties/oidc/properties/exclude",
+];
+const CLAIM_PROBE: &str = "/publicKey";
+
+fn read_crd(root: &Path, name: &str) -> Result<serde_json::Value> {
+    let path = root.join(CHART).join("crds").join(format!("{name}.yaml"));
+    serde_saphyr::from_str(
+        &std::fs::read_to_string(&path).with_context(|| path.display().to_string())?,
+    )
+    .with_context(|| path.display().to_string())
+}
+
+fn collect_fields(node: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+    if let Some(props) = node.get("properties").and_then(|p| p.as_object()) {
+        for (name, child) in props {
+            let p = format!("{path}/{name}");
+            out.push(p.clone());
+            collect_fields(child, &p, out);
+        }
+    }
+    if let Some(items) = node.get("items") {
+        collect_fields(items, &format!("{path}[]"), out);
+    }
+    if let Some(extra) = node.get("additionalProperties") {
+        collect_fields(extra, &format!("{path}{{}}"), out);
+    }
+}
+
+/// The text of [`CRD_FIELDS`] for the CRDs under `root`.
+fn crd_fields(root: &Path) -> Result<String> {
+    let mut out = Vec::new();
+    for name in CRDS {
+        let crd = read_crd(root, name)?;
+        let schema = crd
+            .pointer("/spec/versions/0/schema/openAPIV3Schema")
+            .with_context(|| format!("{name}: no schema in versions[0]"))?;
+        collect_fields(schema, name, &mut out);
+    }
+    out.sort();
+    Ok(out.join("\n") + "\n")
+}
+
+/// Why the CRD schema differs from [`CRD_FIELDS`], if it does.
+fn crd_fields_drift(root: &Path) -> Result<Option<String>> {
+    let have = crd_fields(root)?;
+    let want = std::fs::read_to_string(root.join(CRD_FIELDS)).unwrap_or_default();
+    if have == want {
+        return Ok(None);
+    }
+    let diff = |a: &str, b: &str| {
+        a.lines()
+            .filter(|l| !b.lines().any(|m| m == *l))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Ok(Some(format!(
+        "the CRD schema changed (added: [{}]; removed: [{}]). Add a probe for each new field to \
+         bkc.crdCheck in helm/buildkit-controller/templates/_helpers.tpl and to POOL_PROBES or \
+         CLAIM_PROBE in xtask/src/helm_test.rs, then run `cargo xtask helm-test --update`",
+        diff(&have, &want),
+        diff(&want, &have)
+    )))
+}
+
+fn remove_field(crd: &mut serde_json::Value, pointer: &str) -> Result<()> {
+    let base = "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties";
+    let (parent, name) = pointer.rsplit_once('/').context("probe pointer")?;
+    crd.pointer_mut(&format!("{base}{parent}"))
+        .and_then(|p| p.as_object_mut())
+        .and_then(|p| p.remove(name))
+        .with_context(|| format!("shipped CRD has no {pointer}"))?;
+    Ok(())
+}
+
+/// Renders `bkc.crdCheck` in a scratch chart against CRDs cut down to look older, and
+/// returns one failure line per case that got the wrong verdict. Each case names the
+/// probes removed from the shipped CRDs; the guard must pass the shipped CRDs and refuse
+/// every case with the `kubectl apply` command in its message.
+fn crd_guard_cases(root: &Path) -> Result<(usize, Vec<String>)> {
+    let dir = root.join("target/crd-guard-chart");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("templates"))?;
+    std::fs::write(
+        dir.join("Chart.yaml"),
+        "apiVersion: v2\nname: guard\nversion: 0.0.0\n",
+    )?;
+    std::fs::copy(
+        root.join(CHART).join("templates/_helpers.tpl"),
+        dir.join("templates/_helpers.tpl"),
+    )?;
+    std::fs::write(
+        dir.join("templates/guard.yaml"),
+        "{{ include \"bkc.crdCheck\" (dict \"pools\" (.Files.Get \"pools.json\" | fromJson) \"claims\" (.Files.Get \"claims.json\" | fromJson)) }}\n",
+    )?;
+    let mut cases: Vec<(String, Vec<&str>, bool)> = vec![("shipped CRDs".into(), vec![], true)];
+    for probe in POOL_PROBES {
+        cases.push((format!("pool CRD without {probe}"), vec![probe], false));
+    }
+    cases.push(("0.3.0-style pool CRD".into(), POOL_PROBES.to_vec(), false));
+    cases.push((
+        "claim CRD without publicKey".into(),
+        vec![CLAIM_PROBE],
+        false,
+    ));
+    let (mut passed, mut failures) = (0, Vec::new());
+    for (label, removed, accepted) in cases {
+        let mut pool = read_crd(root, "buildkitpools")?;
+        let mut claim = read_crd(root, "buildkitclaims")?;
+        for probe in &removed {
+            remove_field(
+                if *probe == CLAIM_PROBE {
+                    &mut claim
+                } else {
+                    &mut pool
+                },
+                probe,
+            )?;
+        }
+        std::fs::write(dir.join("pools.json"), pool.to_string())?;
+        std::fs::write(dir.join("claims.json"), claim.to_string())?;
+        let out = crate::kube::helm(&crate::kube::sandbox())
+            .current_dir(root)
+            .args(["template", "guard"])
+            .arg(&dir)
+            .output()
+            .context("running helm")?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let verdict = if out.status.success() == accepted
+            && (accepted || stderr.contains("kubectl apply --server-side --force-conflicts -f helm/buildkit-controller/crds/"))
+        {
+            None
+        } else {
+            Some(format!("crd guard, {label}: accepted={}: {stderr}", out.status.success()))
+        };
+        match verdict {
+            None => {
+                println!("PASS crd guard, {label}");
+                passed += 1;
+            }
+            Some(f) => failures.push(f),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok((passed, failures))
+}
+
 pub(crate) fn helm_test(update: bool) -> Result<()> {
     let root = root();
     let dir = root.join(FIXTURES);
@@ -213,6 +370,17 @@ pub(crate) fn helm_test(update: bool) -> Result<()> {
             passed += 1;
         }
     }
+    if update {
+        std::fs::write(root.join(CRD_FIELDS), crd_fields(&root)?)?;
+    } else if let Some(why) = crd_fields_drift(&root)? {
+        failures.push(why);
+    } else {
+        println!("PASS crd fields match the guard snapshot");
+        passed += 1;
+    }
+    let (n, mut f) = crd_guard_cases(&root)?;
+    passed += n;
+    failures.append(&mut f);
     println!("helm-test: {passed} passed, {} failed", failures.len());
     if !failures.is_empty() {
         bail!("{}", failures.join("\n"));
@@ -234,6 +402,11 @@ mod tests {
         let workspace = env!("CARGO_PKG_VERSION");
         assert_eq!(chart["version"], workspace, "Chart.yaml version");
         assert_eq!(chart["appVersion"], workspace, "Chart.yaml appVersion");
+    }
+
+    #[test]
+    fn crd_schema_matches_the_guard_snapshot() {
+        assert_eq!(super::crd_fields_drift(&crate::root()).unwrap(), None);
     }
 
     #[test]

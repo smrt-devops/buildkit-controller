@@ -38,6 +38,22 @@ test('resolveCa: a named file that is missing is an error naming the variable', 
   assert.throws(() => L.resolveCa('', { NODE_EXTRA_CA_CERTS: '/nonexistent/ca.pem', SSL_CERT_FILE: __filename }), /NODE_EXTRA_CA_CERTS/);
 });
 
+test('writeCaFile writes the CA text to a new 0600 file; readCaFile reads it back', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bk-ca-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const big = `# with built-in roots\n${'x'.repeat(300 * 1024)}`;
+  const a = L.writeCaFile(dir, big);
+  const b = L.writeCaFile(dir, 'PEM');
+  assert.notEqual(a, b, 'each call gets its own file');
+  assert.equal(path.dirname(a), dir);
+  assert.equal(fs.statSync(a).mode & 0o777, 0o600);
+  assert.equal(L.readCaFile(a), big);
+  assert.equal(L.readCaFile(b), 'PEM');
+  assert.equal(L.writeCaFile(dir, undefined), undefined, 'no CA text, no file');
+  assert.equal(L.readCaFile(''), undefined);
+  assert.throws(() => L.readCaFile(path.join(dir, 'missing.pem')), /ENOENT/);
+});
+
 test('parseList splits commas and newlines', () => {
   assert.deepEqual(L.parseList('ci/a, ci/b\n\n ci/c\n'), ['ci/a', 'ci/b', 'ci/c']);
   assert.deepEqual(L.parseList(''), []);

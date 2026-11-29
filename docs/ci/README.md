@@ -50,7 +50,7 @@ Which answers the client repeats, and which end the step:
 | `201` on `POST`, `200` on `GET` | Done. |
 | `202` | Poll the id again. |
 | Connection refused, reset or timed out on `POST`, and any other `5xx` on `POST` | Repeat the `POST` with the same key after `Retry-After`, else after 1, 2, 4 and up to 30 seconds. |
-| `503 pool_exhausted` on `POST` (`Retry-After: 5`) | The allocation hit its queue timeout and that key is spent, or the caller holds its share of the pool. Wait, then `POST` again with a new key while the budget leaves time to queue. |
+| `503 pool_exhausted` on `POST` (`Retry-After: 5`) | The allocation hit its queue timeout and that key is spent, or the caller (one workflow run) already holds or waits for 256 allocations of the pool. Wait, then `POST` again with a new key while the budget leaves time to queue. |
 | `503 pool_exhausted` on `GET` | The claim hit its queue timeout and the id is dead. Same as above: a new `POST` with a new key while the budget lasts, then fail. |
 | `503 upstream_error` (`Retry-After: 2`) | The controller could not reach the Kubernetes API or the issuer's keys (token review, JWKS). Repeat the request after `Retry-After`, on `POST`, `GET` and `DELETE`. |
 | Other `5xx` on `GET`, and connection failures while polling | Poll the same id again after `Retry-After`, else 2 seconds. |

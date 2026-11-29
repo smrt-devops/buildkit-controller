@@ -1255,6 +1255,85 @@ async fn forged_flood_from_one_address_cannot_starve_others() {
     assert_eq!(auth.reviewer.legit_calls.load(Ordering::SeqCst), 2);
 }
 
+/// Forged reviews fail fast, so the in-flight cap alone let one address spend
+/// the whole global rate and starve every uncached caller. Each address now
+/// gets a tenth of it.
+#[tokio::test(start_paused = true)]
+async fn fast_forged_reviews_from_one_address_cannot_spend_the_global_rate() {
+    let auth = sa_auth(FakeReviewer::replying(
+        false,
+        &[AUD],
+        "system:serviceaccount:evil:x",
+    ));
+    let attacker = Some("203.0.113.9".parse().unwrap());
+    let mut busy = 0;
+    for i in 0..60 {
+        let e = auth
+            .authenticate_from(&sub_token("evil:x", i), attacker)
+            .await
+            .unwrap_err();
+        busy += usize::from(e.status() == 503);
+    }
+    assert_eq!(auth.reviewer.calls.load(Ordering::SeqCst), 5);
+    assert_eq!(busy, 55);
+    // The rest of the global rate still serves other addresses.
+    for i in 0..9_u8 {
+        let ip: std::net::IpAddr = format!("198.51.100.{i}").parse().unwrap();
+        for j in 0..5 {
+            let r = auth
+                .authenticate_from(&sub_token("ci:b", 100 + 10 * usize::from(i) + j), Some(ip))
+                .await;
+            assert_eq!(r.unwrap_err().status(), 401, "address {i} review {j}");
+        }
+    }
+    assert_eq!(auth.reviewer.calls.load(Ordering::SeqCst), 50);
+    // The address's share refills at five a second.
+    tokio::time::advance(Duration::from_millis(300)).await;
+    let refilled = auth
+        .authenticate_from(&sub_token("evil:x", 500), attacker)
+        .await
+        .unwrap_err();
+    assert_eq!(refilled.status(), 401);
+    let e = auth
+        .authenticate_from(&sub_token("evil:x", 501), attacker)
+        .await
+        .unwrap_err();
+    assert_eq!(e.status(), 503);
+}
+
+/// The reviewer's probe: after 60 fast-failing forged tokens from one address,
+/// a legitimate service account from another address is still reviewed.
+#[tokio::test(start_paused = true)]
+async fn one_address_cannot_starve_service_account_auth() {
+    let cfg = AuthConfig {
+        oidc: vec![],
+        service_account_audiences: Some(vec![AUD.into()]),
+    };
+    let http = https_client(rustls::RootCertStore::empty()).unwrap();
+    let auth = Authenticator::new(cfg, http, Sorting::default()).unwrap();
+    let attacker = Some("203.0.113.9".parse().unwrap());
+    for i in 0..60 {
+        let _ = auth.authenticate_from(&forged(i), attacker).await;
+    }
+    let ci = Some("198.51.100.4".parse().unwrap());
+    let id = auth.authenticate_from(&legit(0), ci).await.unwrap();
+    assert_eq!(id.owner(), "sa:ci/builder");
+}
+
+/// `maxReviewsPerIp: 0` turns off the per-address rate with the in-flight
+/// cap, for deployments where every caller arrives from one address.
+#[tokio::test(start_paused = true)]
+async fn no_per_ip_cap_means_no_per_ip_rate() {
+    let auth = sa_auth(sa_ok()).with_max_reviews_per_ip(0);
+    let ip = Some("10.0.0.1".parse().unwrap());
+    for i in 0..50 {
+        auth.authenticate_from(&sub_token("ci:builder", i), ip)
+            .await
+            .unwrap();
+    }
+    assert_eq!(auth.reviewer.calls.load(Ordering::SeqCst), 50);
+}
+
 // ---------- per-address review cap ----------
 
 fn sub_token(sub: &str, jti: usize) -> String {
@@ -1374,6 +1453,34 @@ fn github_owner_is_bound_to_the_run() {
     assert_eq!(a, oidc(GH_SUB, gh_run("42", "1")).owner());
 }
 
+/// A GitLab owner is one pipeline: its `sub` is shared by every pipeline of
+/// the project and ref, so jobs of another pipeline cannot release it.
+#[test]
+fn gitlab_owner_is_bound_to_the_pipeline() {
+    let gl = "https://gitlab.example.com";
+    let sub = "project_path:group/app:ref_type:branch:ref:main";
+    let owner = |pipeline: &str, job: &str| {
+        let claims = json!({"sub": sub, "pipeline_id": pipeline, "job_id": job,
+                            "pipeline_source": "push", "project_path": "group/app"});
+        let Value::Object(claims) = claims else {
+            panic!("object")
+        };
+        Identity::Oidc {
+            issuer: gl.into(),
+            subject: sub.into(),
+            claims,
+        }
+        .owner()
+    };
+    assert_eq!(
+        owner("1001", "5"),
+        format!("oidc:{gl}#{sub}#pipeline_id=1001")
+    );
+    assert_ne!(owner("1001", "5"), owner("1002", "5"));
+    // Every job of the pipeline is the same owner, as every job of a GitHub run is.
+    assert_eq!(owner("1001", "5"), owner("1001", "6"));
+}
+
 #[test]
 fn owner_without_run_claims_is_iss_and_sub() {
     let plain = format!("oidc:{GH}#{GH_SUB}");
@@ -1446,6 +1553,52 @@ fn service_account_and_claim_owners_are_unchanged() {
         uid: "u".into(),
     };
     assert_eq!(claim.owner(), "claim:ci/c#u");
+}
+
+/// The reviewer's probe: a custom GitHub `sub` on a long branch makes an
+/// owner over the claim CRD's limit, which failed every create with 500. It is
+/// now folded into a bounded form that is the same for every token of the run.
+#[test]
+fn an_over_long_owner_is_folded_stably() {
+    let branch = format!("refs/heads/{}", "b".repeat(240));
+    let repo = format!("{}/{}", "o".repeat(39), "r".repeat(100));
+    let wf = format!("{repo}/.github/workflows/build.yml@{branch}");
+    let sub = format!("repo:{repo}:context:{branch}:job_workflow_ref:{wf}");
+    let run = |id: &str| json!({"run_id": id, "run_attempt": "1", "job_workflow_ref": wf});
+    let owner = oidc(&sub, run("12345678901")).owner();
+    assert!(owner.len() <= MAX_OWNER_BYTES, "{}", owner.len());
+    let hex = owner
+        .strip_prefix(&format!("oidc:{GH}#%sha256="))
+        .expect("issuer kept");
+    assert_eq!(hex.len(), 64);
+    assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(owner, oidc(&sub, run("12345678901")).owner());
+    assert_ne!(owner, oidc(&sub, run("12345678902")).owner());
+    // A `sub` that spells the folded form stays apart: its `%` is escaped.
+    let spelled = oidc(&format!("%sha256={hex}"), json!({})).owner();
+    assert_eq!(spelled, format!("oidc:{GH}#%25sha256={hex}"));
+    // An owner at the limit is kept as is.
+    let prefix = format!("oidc:{GH}#").len();
+    let fits = "s".repeat(MAX_OWNER_BYTES - prefix);
+    assert_eq!(oidc(&fits, json!({})).owner().len(), MAX_OWNER_BYTES);
+    // Even an absurd issuer stays within the limit.
+    let id = Identity::Oidc {
+        issuer: format!("https://{}", "i".repeat(2000)),
+        subject: "s".into(),
+        claims: serde_json::Map::new(),
+    };
+    assert!(id.owner().starts_with("oidc:%sha256="));
+    assert!(id.owner().len() <= MAX_OWNER_BYTES);
+}
+
+/// [`MAX_OWNER_BYTES`] is the claim CRD's limit.
+#[test]
+fn owner_limit_matches_the_claim_crd() {
+    use kube::CustomResourceExt as _;
+    let v = serde_json::to_value(buildkit_controller_api::claim::BuildKitClaim::crd()).unwrap();
+    let owner = &v["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+        ["owner"];
+    assert_eq!(owner["maxLength"], json!(MAX_OWNER_BYTES));
 }
 
 /// End to end through signature verification: the run claims of a real token

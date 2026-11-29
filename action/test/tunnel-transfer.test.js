@@ -20,7 +20,7 @@ const block = crypto.randomBytes(MIB);
 
 async function forwarder(t, wsPort) {
   const f = await L.startForwarder({ urls: [`http://127.0.0.1:${wsPort}/v1/tunnel`] });
-  t.after(() => L.stopForwarder(f.pid));
+  t.after(() => L.stopForwarder(f.pid, f.id));
   return f;
 }
 

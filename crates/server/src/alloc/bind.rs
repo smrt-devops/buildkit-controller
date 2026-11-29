@@ -35,6 +35,7 @@ use crate::pki::{AllocId, AllocationId, CaBundle, ClientPublicKey, LeafKey};
 use crate::render::{
     self as rnd, ANN_ALLOC, ANN_ALLOCATED_AT, ANN_CREATED_AT, ANN_EXPIRES_AT, template_hash,
 };
+use crate::runtime::stores::Unlisted;
 
 /// How long the binder remembers a claim it bound or a pod it took, for
 /// stores that have not caught up yet.
@@ -140,6 +141,8 @@ pub struct Binder {
     pools: Store<BuildKitPool>,
     pods: Store<Pod>,
     claims: Store<BuildKitClaim>,
+    /// Claim namespaces the claim watch gave up on: their claims are left alone.
+    unlisted: Unlisted,
     certs: Arc<dyn CertSource>,
     cfg: BindConfig,
     metrics: AllocMetrics,
@@ -162,11 +165,21 @@ impl Binder {
             pools,
             pods,
             claims,
+            unlisted: Unlisted::default(),
             certs,
             cfg,
             metrics,
             memory: Mutex::default(),
         }
+    }
+
+    /// Leave out the claims of the namespaces in `unlisted`. Their claims are
+    /// as last listed: binding one would hold a worker for a claim that may
+    /// be gone, and its Secret and status writes may be refused.
+    #[must_use]
+    pub fn with_unlisted(mut self, unlisted: Unlisted) -> Self {
+        self.unlisted = unlisted;
+        self
     }
 
     /// The configuration it binds with.
@@ -193,6 +206,11 @@ impl Binder {
         self.pools.get(&ObjectRef::new(&key.1).within(&key.0))
     }
 
+    /// The claim store without the claims of unlisted namespaces.
+    fn listed_claims(&self) -> Vec<Arc<BuildKitClaim>> {
+        self.unlisted.listed(self.claims.state())
+    }
+
     fn memory(&self) -> std::sync::MutexGuard<'_, Memory> {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -200,7 +218,7 @@ impl Binder {
     /// The pools with waiting claims.
     #[must_use]
     pub fn pools_waiting(&self) -> Vec<PoolKey> {
-        claims::pending(&self.claims.state(), &self.cfg.served)
+        claims::pending(&self.listed_claims(), &self.cfg.served)
             .into_keys()
             .collect()
     }
@@ -209,7 +227,7 @@ impl Binder {
     /// another pass without an event: at the next queue deadline, or soon
     /// after a contended patch.
     pub async fn pass(&self, key: &PoolKey) -> Option<Duration> {
-        let all = self.claims.state();
+        let all = self.listed_claims();
         let mut queue = claims::pending(&all, &self.cfg.served)
             .remove(key)
             .unwrap_or_default();
@@ -317,7 +335,13 @@ impl Binder {
             Ok(a) => a,
             Err(message) => {
                 return self
-                    .fail(c, reason::INVALID_REQUEST, &message, "invalid_request")
+                    .fail(
+                        c,
+                        reason::INVALID_REQUEST,
+                        &message,
+                        "invalid_request",
+                        pass,
+                    )
                     .await;
             }
         };
@@ -566,7 +590,7 @@ impl Binder {
                     Ok(()) => true,
                     Err(Some((r, message))) => {
                         // The sweep retires the pod of a failed claim.
-                        return self.fail(c, r, &message, "internal").await;
+                        return self.fail(c, r, &message, "internal", pass).await;
                     }
                     Err(None) => {
                         pass.retry = true;
@@ -584,6 +608,12 @@ impl Binder {
             Write::Done => {}
             // Deleted meanwhile: the sweep retires the pod.
             Write::Gone => return,
+            // Changed since the store read it (a `seen-at` stamp, say). The
+            // next pass adopts the bound pod and writes the status again.
+            Write::Stale => {
+                pass.retry = true;
+                return;
+            }
             w => {
                 warn!(namespace = ns, claim = name, outcome = ?w, "writing bound claim status");
                 pass.retry = true;
@@ -675,6 +705,7 @@ impl Binder {
                         reason::QUEUE_TIMEOUT,
                         "no worker became free within the queue timeout",
                         "pool_exhausted",
+                        pass,
                     )
                     .await;
             }
@@ -687,13 +718,14 @@ impl Binder {
         }
         let (ns, name) = claim_names(c);
         let status = claims::unbound_status(c, ClaimPhase::Pending, why, message);
-        if !matches!(
-            self.backend
-                .patch_claim_status(ns, name, rv(c), &status)
-                .await,
-            Write::Done | Write::Gone
-        ) {
-            warn!(namespace = ns, claim = name, "writing pending claim status");
+        match self
+            .backend
+            .patch_claim_status(ns, name, rv(c), &status)
+            .await
+        {
+            Write::Done | Write::Gone => {}
+            Write::Stale => pass.retry = true,
+            w => warn!(namespace = ns, claim = name, outcome = ?w, "writing pending claim status"),
         }
     }
 
@@ -716,12 +748,21 @@ impl Binder {
             reason::POOL_NOT_FOUND,
             "pool not found",
             "pool_not_found",
+            pass,
         )
         .await;
     }
 
-    /// The claim fails for good.
-    async fn fail(&self, c: &BuildKitClaim, why: &'static str, message: &str, result: &str) {
+    /// The claim fails for good. A claim that changed since the store read it
+    /// is not failed yet: the next pass decides again.
+    async fn fail(
+        &self,
+        c: &BuildKitClaim,
+        why: &'static str,
+        message: &str,
+        result: &str,
+        pass: &mut Pass,
+    ) {
         let (ns, name) = claim_names(c);
         let status = claims::unbound_status(c, ClaimPhase::Failed, why, message);
         if let Some(uid) = &c.metadata.uid {
@@ -733,6 +774,13 @@ impl Binder {
             .await
         {
             Write::Done | Write::Gone => {}
+            Write::Stale => {
+                if let Some(uid) = &c.metadata.uid {
+                    self.memory().bound.remove(uid);
+                }
+                pass.retry = true;
+                return;
+            }
             w => {
                 warn!(namespace = ns, claim = name, outcome = ?w, "writing failed claim status");
                 if let Some(uid) = &c.metadata.uid {
