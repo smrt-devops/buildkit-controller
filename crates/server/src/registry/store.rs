@@ -404,6 +404,14 @@ pub(super) fn manifest_refs(body: &[u8]) -> Result<(Option<String>, Vec<Digest>)
     Ok((media, refs))
 }
 
+/// Whether `m` is `type/subtype` in visible ASCII. Each pull sends it back
+/// as a header value, and the record keeps it on one line.
+fn valid_media_type(m: &str) -> bool {
+    m.bytes().all(|b| b.is_ascii_graphic())
+        && m.split_once('/')
+            .is_some_and(|(t, s)| !t.is_empty() && !s.is_empty() && !s.contains('/'))
+}
+
 /// Checks that every ref is a stored blob linked in `repo` or in `fallback`,
 /// and returns those linked only in `fallback`.
 fn borrowed(
@@ -1101,7 +1109,7 @@ impl Store {
             .map(str::to_owned)
             .or(field)
             .ok_or_else(|| StoreError::ManifestInvalid("no media type".to_owned()))?;
-        if media_type.contains('\n') {
+        if !valid_media_type(&media_type) {
             return Err(StoreError::ManifestInvalid("bad media type".to_owned()));
         }
         borrowed(&self.index(), repo, fallback, &refs)?;

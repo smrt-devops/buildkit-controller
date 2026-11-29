@@ -2061,3 +2061,66 @@ async fn a_pull_reaches_the_record_at_the_next_collection(kind) {
     assert_eq!(reg.store.keys(), reg.store.listed().await);
 }
 }
+
+store_test! {
+/// A media type is served back as the `Content-Type` of every pull, so a
+/// push whose media type no header can carry is refused, and the tag stays
+/// unset rather than answering 500 on each pull.
+#[tokio::test]
+async fn a_media_type_that_no_header_can_carry_is_refused(kind) {
+    let f = fixture(kind, "media-type").await;
+    let reg = &f.reg;
+    for media in [
+        "application/x\rinjected",
+        "application/x\u{7f}",
+        "application/x\u{e9}",
+        "application/x y",
+        "application",
+        "/x",
+        "application/",
+        "a/b/c",
+    ] {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": media,
+            "manifests": [],
+        }))
+        .unwrap();
+        let r = call(reg, "writer", Method::PUT, "/v2/ns/p/app/manifests/t", &[], &body).await;
+        assert_eq!(
+            (r.status, r.code().as_str()),
+            (StatusCode::BAD_REQUEST, "MANIFEST_INVALID"),
+            "{media:?}"
+        );
+    }
+    // The header path: a value without a subtype.
+    let r = call(
+        reg,
+        "writer",
+        Method::PUT,
+        "/v2/ns/p/app/manifests/t",
+        &[("content-type", "application")],
+        &index_of(&[]),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code().as_str()),
+        (StatusCode::BAD_REQUEST, "MANIFEST_INVALID")
+    );
+    let r = call(reg, "reader", Method::GET, "/v2/ns/p/app/manifests/t", &[], b"").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    // A parameter after the type is dropped from the header, as before.
+    let r = call(
+        reg,
+        "writer",
+        Method::PUT,
+        "/v2/ns/p/app/manifests/t",
+        &[("content-type", "application/vnd.oci.image.index.v1+json; charset=utf-8")],
+        &index_of(&[]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let r = call(reg, "reader", Method::GET, "/v2/ns/p/app/manifests/t", &[], b"").await;
+    assert_eq!((r.status, r.header("content-type")), (StatusCode::OK, INDEX));
+}
+}
