@@ -53,9 +53,11 @@ while read -r tag pre; do
   echo "added $tag"
 done <<<"$releases"
 
-home=${latest:-main}
+# The root and the old URLs lead to latest/, or to main/ before the first release with docs.
+home=main
 if [ -n "$latest" ]; then
   cp -R "$site/$latest" "$site/latest"
+  home=latest
 fi
 jq -n --arg latest "$latest" '{latest: (if $latest == "" then null else $latest end), versions: $ARGS.positional}' \
   --args "${versions[@]}" >"$site/versions.json"

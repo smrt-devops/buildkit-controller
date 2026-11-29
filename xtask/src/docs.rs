@@ -228,7 +228,7 @@ pub(crate) fn docs(git_ref: &str) -> Result<()> {
     }
     ensure!(
         problems.is_empty(),
-        "broken links:\n{}",
+        "broken links and pages missing from SUMMARY.md:\n{}",
         problems.join("\n")
     );
 
@@ -557,19 +557,29 @@ fn resolves(site: &Site, from: &Path, href: &str) -> bool {
 }
 
 /// Every relative `href` of every HTML file that does not resolve. The 404
-/// page is skipped: mdBook makes its links absolute under the site URL.
+/// page can be served at any path, so mdBook gives it a `<base>` of the site
+/// URL and its links are relative to the book's root.
 fn check_links(site: &Site) -> Vec<String> {
     let mut broken = BTreeSet::new();
     for (file, text) in site {
-        if file.extension().is_none_or(|e| e != "html") || file == Path::new("404.html") {
+        if file.extension().is_none_or(|e| e != "html") {
             continue;
         }
+        let not_found = file == Path::new("404.html");
+        let from = if not_found {
+            Path::new("index.html")
+        } else {
+            file.as_path()
+        };
         for href in attr_values(text, "href") {
-            let absolute = href.starts_with('/')
+            // The 404 page's own heading links would point into the root page.
+            let own_heading = not_found && href.starts_with('#');
+            let absolute = own_heading
+                || href.starts_with('/')
                 || href.contains("://")
                 || href.starts_with("mailto:")
                 || href.starts_with("javascript:");
-            if !absolute && !resolves(site, file, &href) {
+            if !absolute && !resolves(site, from, &href) {
                 broken.insert(format!("{}: {href}", file.display()));
             }
         }
@@ -807,7 +817,10 @@ mod tests {
                 "a/c.html",
                 r#"<a href="https://e.com/#y"> <a href="../missing.html">"#,
             ),
-            ("404.html", r#"<a href="/buildkit-controller/main/x.html">"#),
+            (
+                "404.html",
+                r#"<a href="/x/main/x.html"> <a href="a/b.html#x"> <a href="nope.html">"#,
+            ),
             ("css/x.css", ""),
         ]
         .into_iter()
@@ -819,7 +832,11 @@ mod tests {
     fn link_check_finds_missing_files_and_fragments() {
         assert_eq!(
             check_links(&site()),
-            ["a/b.html: ../index.html#nope", "a/c.html: ../missing.html"]
+            [
+                "404.html: nope.html",
+                "a/b.html: ../index.html#nope",
+                "a/c.html: ../missing.html"
+            ]
         );
     }
 
