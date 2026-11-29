@@ -176,6 +176,89 @@ async fn pings_keep_an_answering_tunnel_and_close_a_silent_one() {
     );
 }
 
+/// A client that reads steadily, but behind about 0.8 s of queued
+/// worker output, answers each ping late. The socket keeps taking writes,
+/// so the tunnel stays open (it was cut after three ping intervals).
+#[tokio::test]
+async fn a_live_reader_behind_a_long_backlog_is_not_cut() {
+    let every = Duration::from_millis(100);
+    // 1 MiB between the edge and the client: kernel and gateway buffers.
+    let (s, c) = tokio::io::duplex(1024 * 1024);
+    let server = WebSocketStream::from_raw_socket(s, Role::Server, Some(ws_config())).await;
+    let mut client = WebSocketStream::from_raw_socket(c, Role::Client, None).await;
+    let mut edge = WsBytes::new(server, every);
+    // The worker streams output and reads nothing.
+    let (mut worker, mut far) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let chunk = vec![7u8; 64 * 1024];
+        while far.write_all(&chunk).await.is_ok() {}
+    });
+    // The client reads one 64 KiB message every 50 ms and answers pings as it reads.
+    tokio::spawn(async move {
+        while let Some(Ok(_)) = client.next().await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let copy = tokio::time::timeout(
+        every * 20,
+        tokio::io::copy_bidirectional(&mut edge, &mut worker),
+    )
+    .await;
+    assert!(copy.is_err(), "the tunnel was cut: {copy:?}");
+}
+
+/// A client that sends data but reads nothing, so its pongs never go out,
+/// is alive: any frame it sends resets the count.
+#[tokio::test]
+async fn incoming_frames_keep_a_tunnel_whose_pongs_are_late() {
+    let every = Duration::from_millis(50);
+    let (mut server, mut client) = pair(every).await;
+    let sender = tokio::spawn(async move {
+        loop {
+            if client
+                .send(Message::Binary(Bytes::from_static(b"x")))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            tokio::time::sleep(every / 4).await;
+        }
+    });
+    let read = tokio::time::timeout(every * 10, async {
+        let mut b = [0u8; 1];
+        loop {
+            if let Err(e) = server.read_exact(&mut b).await {
+                return e;
+            }
+        }
+    })
+    .await;
+    assert!(read.is_err(), "the tunnel was cut: {read:?}");
+    sender.abort();
+}
+
+/// A ping that cannot go out behind a stalled write is not counted as
+/// unanswered, so a client that stops reading for a while is not cut by it.
+#[tokio::test]
+async fn a_ping_stuck_behind_a_stalled_write_is_not_counted() {
+    let every = Duration::from_millis(50);
+    let (mut server, _client) = pair(every).await;
+    // The client reads nothing: fill the pipe until a write stalls.
+    let fill = tokio::time::timeout(every, async {
+        let chunk = vec![0u8; WRITE_CHUNK];
+        loop {
+            if let Err(e) = server.write_all(&chunk).await {
+                return e;
+            }
+        }
+    })
+    .await;
+    assert!(fill.is_err(), "the writes stalled");
+    let read = tokio::time::timeout(every * 10, server.read(&mut [0u8; 1])).await;
+    assert!(read.is_err(), "the tunnel was cut: {read:?}");
+}
+
 #[test]
 fn the_accept_key_follows_rfc_6455() {
     let mut h = HeaderMap::new();
