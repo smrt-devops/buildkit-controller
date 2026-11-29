@@ -428,9 +428,9 @@ async fn create_pod<O: KubeOps>(ops: &O, env: &Env<'_>, slot: u32, r: &mut Repor
     match res.out {
         Ok(p) => {
             r.pod_ops.push(("create", "ok"));
-            r.created.push(p);
             // Without its own Secret the pod must not start: a Secret of the same
-            // name planted by someone else would let it. Delete it at once.
+            // name planted by someone else would let it. Delete it at once, and
+            // do not count it as a starting pod.
             if let Err(e) = res.secret {
                 r.errors.push(format!("create slot {slot}: {e}"));
                 if let spawn::PodCreated::Yes { name, uid } = &res.pod {
@@ -441,6 +441,7 @@ async fn create_pod<O: KubeOps>(ops: &O, env: &Env<'_>, slot: u32, r: &mut Repor
                 }
                 return failed(e);
             }
+            r.created.push(p);
             CreateResult::Created
         }
         Err(OpError::Conflict(_)) => {
