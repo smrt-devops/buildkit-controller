@@ -1,46 +1,59 @@
 # Try it on kind
 
-<!-- BRIEF
-Reader: evaluators and contributors with Docker, kind, helm and a checkout. Goal: one build in about ten minutes.
-Covers:
-- Create the kind cluster, build and load the image, label the pool namespace, install with the smallest values.
-- Say plainly that kindnet does not enforce NetworkPolicy, so this cluster is for trusted builds only.
-- A ServiceAccount pool, a ServiceAccount token, and one build with the curl script over a tcp:// endpoint.
-- Optionally the Action's tunnel instead of tcp://.
-- Clean up (link to install/uninstall.md for a real cluster).
-Sources moved below: docs/quickstart.md:77-97 (On kind), :99-120 (Create a pool), :178-193 (First build with curl).
-Docs audit rows: docs/quickstart.md:182-190 (curl step needs the kind install or a tcp:// install),
-docs/quickstart.md:87 (fullnameOverride), docs/quickstart.md:122-137 (the Action step does not apply to kind as written).
-Old line numbers refer to commit 7d3a2a5.
--->
+This page runs the controller on a local [kind](https://kind.sigs.k8s.io/) cluster and sends one build through it. It takes about ten minutes, most of it the first image build. It is for evaluators and contributors. To install on a real cluster, see [First build on a real cluster](first-build.md).
 
-<!-- Moved from docs/quickstart.md:77-97. -->
+> [!WARNING]
+> kind's default network plugin, kindnet, does not enforce NetworkPolicy. Builds on this cluster can reach every pod and the host network. Use it for trusted builds only.
 
-### On kind
+You need:
 
-kind has no load balancer, so this installs without exposure and uses a port-forward and a local name. kind's default CNI, kindnet, does not enforce NetworkPolicy, so this cluster suits a trial with trusted builds only.
+- Docker with buildx, kind, `kubectl`, Helm 3 or later, `curl`, `jq` and `openssl`;
+- a checkout of this repository, with the Rust toolchain from `rust-toolchain.toml` (rustup installs it on first use);
+- free local ports 8443 and 8444.
+
+Run every command from the root of the checkout.
+
+## 1. Create the cluster and load the image
 
 ```sh
 kind create cluster --name bk
 cargo xtask image --tag buildkit-controller:dev --load-kind bk
+```
+
+`kind create cluster` points your current `kubectl` context at the new cluster, `kind-bk`. `cargo xtask image` builds the controller image for your machine's architecture and loads it into the cluster.
+
+## 2. Install the controller
+
+```sh
 kubectl create namespace ci
 kubectl label namespace ci pod-security.kubernetes.io/enforce=privileged
 helm install bk helm/buildkit-controller -n buildkit-system --create-namespace \
-  --set fullnameOverride=buildkit-controller \
   --set image.repository=buildkit-controller --set image.tag=dev \
   --set gateway.enabled=false --set replicaCount=1 \
   --set 'watchNamespaces={ci}' \
-  --set edge.endpoint=tcp://localhost:8444 --set edge.serverName=localhost
-kubectl -n buildkit-system port-forward svc/buildkit-controller 8443:8443 8444:8444 &
+  --set edge.serverName=localhost --set edge.endpoint=tcp://localhost:8444
+kubectl -n buildkit-system rollout status deployment/buildkit-controller
 ```
 
-This install sets `edge.endpoint=tcp://localhost:8444` so the curl recipe in step 4 works, because the recipe has no tunnel client yet. Leave `edge.endpoint` out and forward only port 8443 to use the Action's tunnel instead.
+What the flags do:
 
-The chart also starts the build cache: a one-pod StatefulSet `buildkit-controller-registry` with a 60Gi volume, from your default StorageClass. kind has one. (To keep the cache in an object store instead, see [Build cache](../install/build-cache.md#build-cache).) Check it with `kubectl -n buildkit-system get pods`. To run without a cache, add `--set cache.enabled=false`.
+- The `ci` namespace holds the pool. It must exist before the install, because the chart creates the controller's Role there. Rootless BuildKit needs the `privileged` Pod Security level.
+- `gateway.enabled=false` renders no routes. kind has no Gateway or load balancer, so you reach the controller through a port-forward.
+- `edge.serverName=localhost` is the name in the controller's serving certificate, which matches the port-forward.
+- `edge.endpoint=tcp://localhost:8444` makes allocations name the edge port directly. The curl recipe below needs this, because it has no tunnel client.
 
-<!-- Moved from docs/quickstart.md:99-120. -->
+The chart also starts the build cache, a one-pod StatefulSet `buildkit-controller-registry` with a 60Gi volume from the default StorageClass. kind provides one. `kubectl -n buildkit-system get pods` shows both pods.
 
-## 2. Create a pool
+Forward the API and edge ports to your machine, and keep this running in the background:
+
+```sh
+kubectl -n buildkit-system port-forward svc/buildkit-controller 8443:8443 8444:8444 >/dev/null &
+PF=$!
+```
+
+## 3. Create a pool
+
+The pool admits one ServiceAccount, `builder`, in its own namespace.
 
 ```sh
 kubectl -n ci create serviceaccount builder
@@ -56,28 +69,56 @@ spec:
       - serviceAccount:
           name: builder
 YAML
-kubectl get bkp -n ci
+kubectl -n ci wait buildkitpool/dev --for=condition=Ready --timeout=2m
+kubectl -n ci get bkp
 ```
 
-`READY` turns `True` when the spec is valid, the controller has a CA and the pool's sandbox objects (ServiceAccount and NetworkPolicy) are applied. With the default `scaling.min: 0` the pool starts no pods until the first request, so the first build waits for one pod start (up to `workers.startTimeout`, 2 minutes by default). Set `scaling.min: 1` to keep one warm.
+The pool is `Ready` once the controller has a CA and has applied the pool's ServiceAccount and NetworkPolicy. It starts no pods yet: `scaling.min` is 0 by default, so the first build waits for one pod to start, up to `workers.startTimeout` (2 minutes by default). Set `spec.scaling.min: 1` to keep one warm.
 
-A caller that matches no rule gets 404 `pool_not_found`.
+## 4. Run a build
 
-<!-- Moved from docs/quickstart.md:178-193. -->
+[`docs/ci/buildkit-allocate.sh`](../ci/buildkit-allocate.sh) allocates a worker, creates a buildx remote builder for it, runs your command, and releases the worker when the command ends. It generates the key pair locally and sends only the public key.
 
-## 4. First build with curl
-
-The script `docs/ci/buildkit-allocate.sh` needs `curl`, `jq`, `openssl` and `docker buildx`. It works only with a `tcp://` `edge.endpoint`, such as the one in the kind install above, until a client binary ships: with the default tunnel endpoint it stops with a clear message. It generates a P-256 key, sends only the public key, creates a remote builder, runs your command, and releases the allocation on exit.
-
-On a cluster, a ServiceAccount token is the simplest credential. The pool above already allows the `builder` ServiceAccount. Run these commands.
+Make a token for the `builder` ServiceAccount, save the controller's CA, which signed the API's certificate, and create something to build:
 
 ```sh
 export TOKEN=$(kubectl -n ci create token builder --audience buildkit-controller)
-export API=https://bk.example.com POOL=ci/dev   # :8443 with a LoadBalancer, https://localhost:8443 on kind
-# Only when the API serves the controller's certificate (LoadBalancer, passthrough, kind):
-kubectl -n buildkit-system get configmap buildkit-controller-ca-bundle -o 'jsonpath={.data.ca\.crt}' > /tmp/bk-ca.pem
-export API_CA=/tmp/bk-ca.pem
-sh docs/ci/buildkit-allocate.sh sh -c 'docker buildx build --builder "$BUILDER" .'
+DEMO=$(mktemp -d)
+kubectl -n buildkit-system get configmap buildkit-controller-ca-bundle -o 'jsonpath={.data.ca\.crt}' > "$DEMO/ca.pem"
+printf 'FROM alpine:3.22\nRUN echo built on buildkit-controller\n' > "$DEMO/Dockerfile"
 ```
 
-The `TTL` and `QUEUE_TIMEOUT` variables (seconds) are optional. Mask `TOKEN` in any CI log. The token must still be valid when the script releases the allocation at the end, and `kubectl create token` lasts 1 hour by default. For a longer build, pass `--duration`, or keep a fresh token in a file and set `TOKEN_FILE`, which the script reads before every request.
+Then run the build:
+
+```sh
+API=https://localhost:8443 API_CA="$DEMO/ca.pem" POOL=ci/dev \
+  sh docs/ci/buildkit-allocate.sh sh -c 'docker buildx build --builder "$BUILDER" --progress plain "$0"' "$DEMO"
+```
+
+While it runs, `kubectl -n ci get pods` shows the worker `dev-<slot>` and `kubectl -n buildkit-system get bkc` shows its claim. The script prints the cache flags it got; add `$CACHE_ARGS` to the build command to use the cache. The token from `kubectl create token` lasts one hour, and it must still be valid when the script releases the worker.
+
+## 5. Try the tunnel (optional)
+
+A real install uses the tunnel by default: clients reach the edge inside a WebSocket on the API's own route, so one hostname and one HTTPS listener are enough. The GitHub Action runs the forwarder the tunnel needs. The curl recipe has none, so it stops with a message when it gets a tunnel endpoint.
+
+To see the tunnel on kind, upgrade without the `tcp://` endpoint and forward only the API port:
+
+```sh
+kill $PF
+helm upgrade bk helm/buildkit-controller -n buildkit-system --reuse-values --set edge.endpoint=
+kubectl -n buildkit-system rollout status deployment/buildkit-controller
+kubectl -n buildkit-system port-forward svc/buildkit-controller 8443:8443 >/dev/null &
+PF=$!
+```
+
+Allocations now name `/v1/tunnel` as their endpoint. A GitHub-hosted runner cannot reach a port-forward on your machine, so running the Action against this cluster needs a self-hosted runner on the same machine, with `url: https://localhost:8443` and the content of `$DEMO/ca.pem` as `ca-cert`. [First build on a real cluster](first-build.md) shows the Action against a reachable install.
+
+## 6. Clean up
+
+```sh
+kill $PF
+kind delete cluster --name bk
+rm -rf "$DEMO"
+```
+
+Deleting the cluster removes everything the controller made. To remove it from a cluster you keep, see [Uninstall](../install/uninstall.md).

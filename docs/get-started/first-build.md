@@ -1,83 +1,132 @@
 # First build on a real cluster
 
-<!-- BRIEF
-Reader: platform engineers with a cluster that meets install/requirements.md, a Gateway, and a GitHub repository.
-Covers, in order, with the shortest correct values:
-- Create and label the pool namespace, install the chart from OCI with watchNamespaces, the Gateway parentRefs and
-  the GitHub OIDC issuer, point DNS at the Gateway.
-- Apply a GitHub OIDC pool (examples/pool-github-oidc.yaml) and check it is Ready.
-- Add the Action to a workflow and run one build. When the API CA is needed and how to store it (BK_CA).
-- Next steps: exposure choices, authentication rules, production hardening (worker security, cache, observability).
-Sources moved below: docs/quickstart.md:1-3 (intro), :51-75 (On a real cluster), :122-139 (Action workflow),
-:158-167 (trusting the API certificate).
-Docs audit rows: docs/quickstart.md:122-137, docs/quickstart.md:3 ("helm 3": the goldens use helm 4),
-README.md:28 and docs/quickstart.md:55 (tcp:// plus passthrough), the install-command drift in review-docs
-"Duplication and structure" (Install command; API CA trust and BK_CA recipe, gh variable set --org against --repo).
-Old line numbers refer to commit 7d3a2a5.
--->
+This page is the shortest path from a Kubernetes cluster to a GitHub Actions job that builds on a worker from the controller. It installs release 0.5.0 behind a Gateway API Gateway, creates one pool for one repository, and runs one build.
 
-<!-- Moved from docs/quickstart.md:3-3. -->
+You need:
 
-This page installs the controller, creates a pool and runs one build with the GitHub Action and with plain curl. You need `kubectl`, `helm` 3, and a cluster on Kubernetes 1.30 or later. The commands install the chart from a checkout of this repository (`helm/buildkit-controller`); the next section shows how to install it from a release instead.
+- a cluster that meets the [requirements](../install/requirements.md), on Kubernetes 1.30 or later, with a CNI that enforces NetworkPolicy and a default StorageClass;
+- the Gateway API v1.4.0 or later standard-channel CRDs and an implementation that supports HTTPRoute and BackendTLSPolicy, such as Envoy Gateway;
+- a Gateway with an HTTPS listener whose certificate covers the DNS name you will use. This page assumes a Gateway `bk` in namespace `gateway-system` with the listener `api` on port 443;
+- `kubectl`, Helm 3 or later, and the GitHub CLI `gh`;
+- a GitHub repository where you can add a workflow.
 
-<!-- Moved from docs/quickstart.md:51-75. -->
+Replace `bk.example.com` with your DNS name and `<owner>/<repo>` with your repository throughout.
 
-### On a real cluster
+## 1. Install the controller
 
-The chart exposes the controller through a Gateway API Gateway: one HTTPRoute for the API. Builds tunnel through that route, so one hostname and one HTTPS listener are enough behind any gateway, including ones that terminate TLS. You need the Gateway API v1.4.0 or later standard-channel CRDs, an implementation that supports HTTPRoute and BackendTLSPolicy, and a Gateway with an HTTPS listener whose certificate covers your DNS name. [the chart README](../install/exposure.md#exposure) has an Envoy Gateway example and the list of implementations. This page assumes a Gateway `bk` in namespace `gateway-system` with the API listener `api` on 443.
-
-Installs that want to skip the extra hop of the tunnel can set `edge.endpoint` to a `tcp://` address and add a TLS passthrough listener for the edge. See the chart README.
-
-Pick a DNS name, create the pool namespace, install, then point the name at the Gateway's address. The namespace must exist before `helm install`, because the chart creates a Role and RoleBinding in each namespace in `watchNamespaces`.
+Create the namespace for the pool first. The chart creates the controller's Role in each namespace in `watchNamespaces`, so they must exist before the install. Rootless BuildKit needs the `privileged` Pod Security level.
 
 ```sh
 kubectl create namespace ci
 kubectl label namespace ci pod-security.kubernetes.io/enforce=privileged
-helm install bk helm/buildkit-controller -n buildkit-system --create-namespace \
+helm install bk oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.5.0 \
+  -n buildkit-system --create-namespace \
   --set edge.serverName=bk.example.com \
   --set-json 'gateway.api.parentRefs=[{"name":"bk","namespace":"gateway-system","sectionName":"api"}]' \
   --set 'watchNamespaces={ci}' \
   --set 'auth.oidc[0].url=https://token.actions.githubusercontent.com' \
   --set 'auth.oidc[0].audiences={buildkit-controller}'
-kubectl get httproute -n buildkit-system
+kubectl -n buildkit-system rollout status deployment/buildkit-controller
+kubectl -n buildkit-system get httproute
 ```
 
-`watchNamespaces` lists the namespaces that hold pools (`ci`, created before the install). The chart grants the controller pod and Secret access in those namespaces only, and the controller ignores pools anywhere else. Leave it out and the controller serves every namespace through a ClusterRole that can create pods and Secrets anywhere, kube-system included. The chart refuses to render without `edge.serverName` and `gateway.api.parentRefs` (or `gateway.parentRefs`). The API URL is `https://bk.example.com`. The Action runs a local forwarder for the tunnel and needs no new inputs. Without `auth.oidc`, only ServiceAccount tokens authenticate.
+- `edge.serverName` is required. It is the API hostname and the name in the controller's serving certificate.
+- `gateway.api.parentRefs` attaches the API's HTTPRoute to your Gateway's HTTPS listener. The Gateway terminates TLS with its own certificate and re-encrypts to the controller. Builds go through the same route, in a WebSocket tunnel, so you need no second listener.
+- `watchNamespaces` limits the controller to the `ci` namespace. Leave it out and the controller gets rights to create pods and Secrets in every namespace.
+- `auth.oidc` trusts GitHub's OIDC issuer for tokens with the audience `buildkit-controller`, the Action's default.
 
-Behind a gateway every client reaches the controller from the gateway's addresses. The chart then turns off `edge.maxHandshakesPerIp`, because a tunnel handshake counts against the gateway's address, but `api.maxConnectionsPerIp` and `auth.serviceAccount.maxReviewsPerIp` apply to all clients together. Raise them or set them to 0 before many jobs start at once, or turn on PROXY protocol (see [operations.md](../install/exposure.md#exposure)).
+Then point `bk.example.com` at the Gateway's address. The API URL is `https://bk.example.com`.
 
-Without a Gateway, use a load balancer instead: replace the `parentRefs` flag with `--set service.type=LoadBalancer`, point the DNS name at the Service address from `kubectl get svc -n buildkit-system`, and use `https://bk.example.com:8443` as the API URL. Some load balancers need a higher idle timeout. See [the chart README](../install/exposure.md#load-balancer-idle-timeout).
+## 2. Create a pool
 
-<!-- Moved from docs/quickstart.md:122-139. -->
+Find your repository's numeric id. Rules match ids, not names, because a name can be registered again by someone else.
 
-## 3. First build with the GitHub Action
+```sh
+gh api repos/<owner>/<repo> --jq .id
+```
 
-Add this to a workflow in a repository the pool allows. The pool above has only the ServiceAccount rule, so for GitHub Actions apply `examples/pool-github-oidc.yaml` (edit its claims first, and use `pools: ci/amd64`) and keep the `auth.oidc` issuer from step 1.
+Create a pool that admits pushes to `main` of that repository, with the id in place of `123456789`:
+
+```sh
+kubectl apply -f - <<'YAML'
+apiVersion: buildkit.smrt-devops.net/v1alpha1
+kind: BuildKitPool
+metadata:
+  name: amd64
+  namespace: ci
+spec:
+  platforms: [linux/amd64]
+  access:
+    rules:
+      - oidc:
+          issuer: https://token.actions.githubusercontent.com
+          claims:
+            repository_id: "123456789"
+            ref: refs/heads/main
+            event_name: push
+YAML
+kubectl -n ci wait buildkitpool/amd64 --for=condition=Ready --timeout=2m
+```
+
+The issuer must equal the `auth.oidc` URL byte for byte, or the pool reports `Degraded=True` with reason `UnknownIssuer`. The rule admits only `push` events, because `pull_request_target` and similar events can run code from forks. Keep untrusted builds in a separate pool ([Worker security](../install/worker-security.md)). [`examples/pool-github-oidc.yaml`](../../examples/pool-github-oidc.yaml) shows rules for an organization and for release workflows.
+
+The pool keeps no warm pods by default (`scaling.min: 0`), so the first build waits for a pod to start.
+
+## 3. Run a build
+
+Add `.github/workflows/build.yml` to the repository:
 
 ```yaml
-permissions:
-  id-token: write
-  contents: read
-steps:
-  - uses: actions/checkout@v7
-  - uses: smrt-devops/buildkit-controller/action@v0.5.0   # pin a release tag or a commit SHA
-    with:
-      url: https://bk.example.com   # https://bk.example.com:8443 with a LoadBalancer
-      pools: ci/amd64
-      # ca-cert: ${{ vars.BK_CA }}   # only when the API certificate is not publicly trusted; see below
-  - run: docker buildx build .
+name: build
+on:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: smrt-devops/buildkit-controller/action@v0.5.0
+        with:
+          url: https://bk.example.com
+          pools: ci/amd64
+      - run: docker buildx build --platform linux/amd64 .
 ```
 
+`id-token: write` lets the job request the OIDC token the Action sends. The Action allocates a worker, makes it the default buildx builder, runs a local forwarder for the tunnel, and releases the worker in its post step, even when the job fails. Pin it to a release tag or a commit SHA. The `@v0` tag moves to each new 0.x release.
 
-<!-- Moved from docs/quickstart.md:158-167. -->
+Push to `main`. While the job runs, `kubectl -n ci get pods` shows the worker and `kubectl -n buildkit-system get bkc` shows its claim.
 
-Behind the Gateway, the API presents the Gateway's certificate. When that certificate is publicly trusted, the Action needs no `ca-cert`. The Action runs a local forwarder for the tunnel and trusts the CA that comes with each allocation.
+To use the build cache, pass the Action's `cache-args` output to the build, for example `docker buildx build ${{ steps.bk.outputs.cache-args }} .` with `id: bk` on the Action step. See [GitHub Actions](../ci/github-actions.md).
 
-With a LoadBalancer, or `gateway.api.mode: passthrough`, the API serves the controller's own certificate, issued by its client CA. To trust it, read the CA from the ConfigMap the leader maintains and store it in the `BK_CA` variable that the workflow passes as `ca-cert`.
+## When the API certificate is not publicly trusted
+
+With the setup above, the API presents the Gateway's certificate, and the Action needs no CA when that certificate is publicly trusted. The build connection needs none either: each allocation carries the CA for it.
+
+You must pass a CA in two cases:
+
+- The Gateway's certificate comes from a private CA. Pass that CA.
+- The API serves the controller's own certificate: with `service.type=LoadBalancer`, or `gateway.api.mode: passthrough`. Pass the controller's CA, unless you gave the controller a publicly trusted certificate through `edge.tls.secretName`.
+
+Store the CA in a repository variable named `BK_CA`. For the controller's CA:
 
 ```sh
 kubectl -n buildkit-system get configmap buildkit-controller-ca-bundle -o 'jsonpath={.data.ca\.crt}' \
   | gh variable set BK_CA --repo <owner>/<repo>
 ```
 
-To skip this step, give the controller a certificate from a public CA through `edge.tls.secretName`. If the Gateway's own certificate comes from a private CA, store that CA in `BK_CA` instead.
+Use `--org <org> --visibility all` instead of `--repo` to share it with every repository of an organization. Then add `ca-cert: ${{ vars.BK_CA }}` to the Action's `with:` block.
+
+## Without a Gateway
+
+Replace the `--set-json 'gateway.api.parentRefs=...'` flag with `--set service.type=LoadBalancer`, point the DNS name at the address `kubectl -n buildkit-system get svc buildkit-controller` shows, and use `https://bk.example.com:8443` as the URL. The controller then serves its own certificate, so set `ca-cert` as above. Some load balancers need a higher idle timeout ([Exposure](../install/exposure.md)).
+
+## Next steps
+
+- [Exposure](../install/exposure.md): the tunnel against a `tcp://` edge endpoint, which also needs a TLS passthrough listener and Gateway API v1.5.0 for TLSRoute, PROXY protocol, and the per-address caps behind a gateway.
+- [Authentication and access rules](../install/authentication.md): rules for organizations, workflows and ServiceAccounts.
+- [Worker security](../install/worker-security.md), [Build cache](../install/build-cache.md) and [Observability](../operate/observability.md) before production use.
+- [Other CI systems](../ci/other-ci.md): the curl recipe, which needs a `tcp://` edge endpoint.
