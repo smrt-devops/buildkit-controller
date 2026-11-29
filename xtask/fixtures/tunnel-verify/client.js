@@ -29,13 +29,12 @@ process.stdin.resume();
 
 async function main() {
   const cfg = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
-  const ca = fs.readFileSync(cfg.caFile, 'utf8');
   const direct = cfg.nodes.map((n) => {
     const a = JSON.parse(fs.readFileSync(n.alloc, 'utf8'));
     const m = L.writeMaterial(n.dir, a, fs.readFileSync(n.key, 'utf8'));
     return { ...m, endpoint: a.endpoint, serverName: a.serverName, platforms: n.platforms };
   });
-  const nodes = await L.useTunnels(direct, { api: cfg.api, ca, onStarted: (p) => { pid = p; } });
+  const nodes = await L.useTunnels(direct, { api: cfg.api, caFile: cfg.caFile, onStarted: (p) => { pid = p; } });
   for (const args of L.buildxCommands(cfg.builder, nodes)) {
     if (args[1] !== 'use') execFileSync('docker', args, { stdio: ['ignore', 'ignore', 'inherit'] });
   }

@@ -34,8 +34,10 @@ async function run() {
   // Persist state before any POST so a cancel mid-way still releases what succeeded.
   gha.saveState('api', api);
   gha.saveState('audience', aud);
-  gha.saveState('ca', ca || '');
   const root = process.env.RUNNER_TEMP || require('node:os').tmpdir();
+  // The post step and the forwarder read the CA from this file; post deletes it.
+  const caFile = L.writeCaFile(root, ca);
+  gha.saveState('ca-file', caFile || '');
   // Every id that may still hold a worker, bound or queued. State is rewritten on each change, so a
   // cancel while an allocation is still queued releases it in the post step.
   const live = new Set();
@@ -92,7 +94,7 @@ async function run() {
   // A path endpoint is the tunnel: one detached forwarder, one local port per allocation.
   const logFile = path.join(root, `buildkit-tunnel-${ids[0]}.log`);
   const nodes = await L.useTunnels(direct, {
-    api, ca, logFile,
+    api, caFile, logFile,
     onStarted: (pid) => { gha.saveState('forwarder', String(pid)); gha.saveState('forwarder-log', logFile); },
   });
   L.createBuilder(builder, nodes, docker, () => gha.saveState('builder', builder));

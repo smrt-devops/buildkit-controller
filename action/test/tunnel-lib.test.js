@@ -46,11 +46,11 @@ test('useTunnels gives each tunnel node its own local port and leaves tcp nodes 
   ];
   const started = [];
   const out = await L.useTunnels(nodes, {
-    api: 'https://bk.example.com', ca: 'PEM', logFile: '/x/fwd.log',
+    api: 'https://bk.example.com', caFile: '/x/ca.pem', logFile: '/x/fwd.log',
     start: async (a) => { started.push(a); return { pid: 4242, ports: [5001, 5002] }; },
     onStarted: (pid) => started.push(pid),
   });
-  assert.deepEqual(started, [{ urls: ['https://bk.example.com/v1/tunnel', 'https://bk.example.com/v1/tunnel'], ca: 'PEM', logFile: '/x/fwd.log' }, 4242]);
+  assert.deepEqual(started, [{ urls: ['https://bk.example.com/v1/tunnel', 'https://bk.example.com/v1/tunnel'], caFile: '/x/ca.pem', logFile: '/x/fwd.log' }, 4242]);
   assert.deepEqual(out.map((n) => n.endpoint), ['tcp://127.0.0.1:5001', 'tcp://x.example:1', 'tcp://127.0.0.1:5002']);
   assert.deepEqual(out[0].platforms, ['linux/a']);
   assert.equal(nodes[0].endpoint, '/v1/tunnel', 'input is not modified');
@@ -79,7 +79,7 @@ test('stopForwarder ignores state that is not a pid', () => {
   for (const v of ['', undefined, 'abc', '0', '1', '-5', '1.5']) assert.equal(L.stopForwarder(v), false, String(v));
 });
 
-test('the forwarder gets the CA and none of the runner environment, so no token or key', async (t) => {
+test('the forwarder gets the CA file and none of the runner environment, so no token or key', async (t) => {
   const out = path.join(scratch(t), 'env.json');
   const script = fakeScript(t, `require('fs').writeFileSync(${JSON.stringify(out)}, JSON.stringify(process.env));
 process.stdout.write('{"ports":[6001]}\\n'); setInterval(() => {}, 1000);`);
@@ -87,15 +87,15 @@ process.stdout.write('{"ports":[6001]}\\n'); setInterval(() => {}, 1000);`);
   const tracking = process.env.RUNNER_TRACKING_ID;
   delete process.env.RUNNER_TRACKING_ID;
   t.after(() => { delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN; if (tracking !== undefined) process.env.RUNNER_TRACKING_ID = tracking; });
-  const f = await L.startForwarder({ urls: ['https://a/v1/tunnel'], ca: 'CA PEM', script });
+  const f = await L.startForwarder({ urls: ['https://a/v1/tunnel'], caFile: '/runner/tmp/ca.pem', script });
   t.after(() => L.stopForwarder(f.pid));
   const env = JSON.parse(fs.readFileSync(out, 'utf8'));
-  assert.equal(env.BUILDKIT_TUNNEL_CA, 'CA PEM');
+  assert.equal(env.BUILDKIT_TUNNEL_CA_FILE, '/runner/tmp/ca.pem');
   assert.ok(!JSON.stringify(env).includes('secret-bearer'));
   assert.deepEqual(Object.keys(env).filter((k) => /^(ACTIONS|GITHUB|RUNNER|INPUT|STATE)_/.test(k)), []);
 });
 
-test('the forwarder gets RUNNER_TRACKING_ID when the runner sets it, and nothing else besides the CA', async (t) => {
+test('the forwarder gets RUNNER_TRACKING_ID when the runner sets it, and nothing else besides the CA file', async (t) => {
   const out = path.join(scratch(t), 'env.json');
   const script = fakeScript(t, `require('fs').writeFileSync(${JSON.stringify(out)}, JSON.stringify(process.env));
 process.stdout.write('{"ports":[6002]}\\n'); setInterval(() => {}, 1000);`);
@@ -106,13 +106,13 @@ process.stdout.write('{"ports":[6002]}\\n'); setInterval(() => {}, 1000);`);
     delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
     if (tracking === undefined) delete process.env.RUNNER_TRACKING_ID; else process.env.RUNNER_TRACKING_ID = tracking;
   });
-  const f = await L.startForwarder({ urls: ['https://a/v1/tunnel'], ca: 'CA PEM', script });
+  const f = await L.startForwarder({ urls: ['https://a/v1/tunnel'], caFile: '/runner/tmp/ca.pem', script });
   t.after(() => L.stopForwarder(f.pid));
   const env = JSON.parse(fs.readFileSync(out, 'utf8'));
   assert.equal(env.RUNNER_TRACKING_ID, 'track-7');
-  assert.equal(env.BUILDKIT_TUNNEL_CA, 'CA PEM');
+  assert.equal(env.BUILDKIT_TUNNEL_CA_FILE, '/runner/tmp/ca.pem');
   // macOS adds __CF_USER_TEXT_ENCODING to every child process; it is not passed by the parent.
-  assert.deepEqual(Object.keys(env).filter((k) => k !== '__CF_USER_TEXT_ENCODING').sort(), ['BUILDKIT_TUNNEL_CA', 'RUNNER_TRACKING_ID']);
+  assert.deepEqual(Object.keys(env).filter((k) => k !== '__CF_USER_TEXT_ENCODING').sort(), ['BUILDKIT_TUNNEL_CA_FILE', 'RUNNER_TRACKING_ID']);
   assert.ok(!JSON.stringify(env).includes('secret-bearer'));
 });
 
@@ -140,6 +140,11 @@ test('startForwarder fails with the child output when it exits early, prints jun
   const silent = fakeScript(t, `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`);
   await assert.rejects(L.startForwarder({ urls: ['https://a/x'], script: silent, timeoutMs: 300 }), /did not start in time/);
   assert.ok(await waitDead(Number(fs.readFileSync(pidFile, 'utf8'))), 'the child that never answered is killed');
+});
+
+test('the forwarder reads its CA from the file, and fails to start when the file cannot be read', async (t) => {
+  const missing = path.join(scratch(t), 'missing.pem');
+  await assert.rejects(L.startForwarder({ urls: ['https://a/v1/tunnel'], caFile: missing }), /exited with 1: ENOENT.*missing\.pem/);
 });
 
 test('the forwarder appends one line per failed open to its log file: time, URL, error', async (t) => {

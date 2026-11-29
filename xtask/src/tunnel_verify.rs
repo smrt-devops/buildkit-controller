@@ -602,14 +602,18 @@ fn post_step(api: &Api, builder: &Builder, allocs: &[&Alloc]) -> Result<String> 
         .map_err(|_| anyhow::anyhow!("random bytes"))?;
     let bearer = hex(&nonce);
     let stub = OidcStub::start(&api.token, &bearer)?;
-    let ca = std::fs::read_to_string(&api.ca)?;
+    // A copy, as the main step writes one: the post step deletes the file it is given.
+    let ca = write(
+        &api.work.join("post-ca.pem"),
+        &std::fs::read_to_string(&api.ca)?,
+    )?;
     let join =
         |f: &dyn Fn(&Alloc) -> String| allocs.iter().map(|a| f(a)).collect::<Vec<_>>().join(",");
     let out = output(
         Command::new("node")
             .arg(root().join("action/dist/post.js"))
             .env("STATE_api", API.as_str())
-            .env("STATE_ca", ca)
+            .env("STATE_ca-file", ca)
             .env("STATE_ids", join(&|a| a.id.clone()))
             .env("STATE_dirs", join(&|a| a.material().display().to_string()))
             .env("STATE_builder", &builder.name)

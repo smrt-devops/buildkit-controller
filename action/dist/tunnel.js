@@ -2,7 +2,7 @@
 // Local forwarder for the tunnel transport. buildx dials only tcp://, so this
 // process listens on 127.0.0.1, opens one WebSocket per accepted connection and copies bytes both
 // ways. Node built-ins only, with its own RFC 6455 framing. It holds no tokens or keys: the one
-// secret-free input is the CA bundle for the WebSocket, in BUILDKIT_TUNNEL_CA.
+// secret-free input is the CA bundle for the WebSocket, in the file BUILDKIT_TUNNEL_CA_FILE names.
 //
 //   node tunnel.js --url <https://host/v1/tunnel> [--url ...]
 //
@@ -285,7 +285,9 @@ function main(argv) {
     const what = String((e && e.message) || e).replace(/\s+/g, ' ');
     try { fs.appendFileSync(logFile, `${new Date().toISOString()} ${url} ${e && e.code ? `${e.code} ` : ''}${what}\n`, { mode: 0o600 }); } catch { /* the log is best effort */ }
   };
-  return serve(urls, { ca: process.env.BUILDKIT_TUNNEL_CA || undefined, log }).then((s) => {
+  const caFile = process.env.BUILDKIT_TUNNEL_CA_FILE;
+  const ca = caFile ? fs.readFileSync(caFile, 'utf8') : undefined;
+  return serve(urls, { ca, log }).then((s) => {
     const stop = () => { s.close(); process.exit(0); };
     process.on('SIGTERM', stop);
     process.on('SIGINT', stop);
@@ -294,7 +296,7 @@ function main(argv) {
 }
 
 if (require.main === module) {
-  main(process.argv.slice(2)).catch((e) => {
+  Promise.resolve().then(() => main(process.argv.slice(2))).catch((e) => {
     process.stderr.write(`${e.message}\n`);
     process.exit(1);
   });
