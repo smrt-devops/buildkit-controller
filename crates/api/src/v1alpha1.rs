@@ -744,7 +744,9 @@ pub struct ClaimsRule {
 }
 
 /// A claim pattern, 1 to 256 characters. `*` matches any run of characters, the empty run included.
-/// A value made only of `*` means the claim is present (a non-empty string, or an array holding one),
+/// A boolean claim is matched as `true` or `false`, a number in its JSON form.
+/// A value made only of `*` means the claim is present (a non-empty string, a boolean, a number,
+/// or an array holding one),
 /// and is accepted only beside another claim whose value has a character other than `*`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::pods::ptr;
 use super::pool::rules;
-use crate::auth::Identity;
+use crate::auth::{Identity, claim_text};
 use crate::render::{self, ANN_BRANCH_SCOPE, ANN_SCOPE, ANN_TIER};
 
 /// GitHub Actions events whose builds may write the cache by default, when
@@ -171,13 +171,13 @@ fn claim(claims: &serde_json::Map<String, Value>, k: &str) -> Option<String> {
     }
 }
 
-/// Whether the claim `k` is true: GitHub and GitLab send `"true"`.
+/// Whether the claim `k` reads as `true` (GitHub and GitLab send `"true"`),
+/// by the same [`claim_text`] that access rules match.
 fn is_true(claims: &serde_json::Map<String, Value>, k: &str) -> bool {
-    match claims.get(k) {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::String(s)) => s == "true",
-        _ => false,
-    }
+    claims
+        .get(k)
+        .and_then(claim_text)
+        .is_some_and(|s| s == "true")
 }
 
 /// The scope id of `who` in `pool`.

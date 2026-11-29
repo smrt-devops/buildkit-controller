@@ -152,6 +152,21 @@ fn oidc_owner(issuer: &str, subject: &str, claims: &Map<String, Value>) -> Strin
     }
 }
 
+/// The text of a scalar claim, as access rules and cache tiers compare it: a
+/// string as is, a boolean as `true` or `false`, a number in its JSON form.
+/// Issuers send the same claim either way (GitHub's `ref_protected` is
+/// `"true"`, other issuers send `true`), so a rule written as text must match
+/// both. Arrays, objects and null have none.
+#[must_use]
+pub fn claim_text(v: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    match v {
+        Value::String(s) => Some(s.as_str().into()),
+        Value::Bool(b) => Some(if *b { "true" } else { "false" }.into()),
+        Value::Number(n) => Some(n.to_string().into()),
+        Value::Null | Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
 /// The longest owner: the `maxLength` of the claim CRD's `spec.owner`.
 pub const MAX_OWNER_BYTES: usize = 1024;
 
