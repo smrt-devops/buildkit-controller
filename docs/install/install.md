@@ -50,7 +50,7 @@ kubectl label namespace ci pod-security.kubernetes.io/enforce=privileged
 
 ## Install
 
-Write the values into a file. This one serves pools in the `ci` namespace, accepts GitHub Actions tokens, and puts the API on the HTTPS listener `https` of the Gateway `bk` in `gateway-system`:
+Write the values into a file. This one serves pools in the `ci` namespace, accepts GitHub Actions tokens, and puts the API on the HTTPS listener `api` of the Gateway `bk` in `gateway-system`. [Required values](#required-values) below says which keys every install needs:
 
 ```yaml
 # values.yaml
@@ -63,9 +63,11 @@ auth:
       audiences: [buildkit-controller]
 gateway:
   api:
-    parentRefs: [{name: bk, namespace: gateway-system, sectionName: https}]
+    parentRefs: [{name: bk, namespace: gateway-system, sectionName: api}]
 workerNetwork:
-  clusterCIDRs: [10.244.0.0/16, 10.96.0.0/12, 10.0.0.0/16]   # this cluster's pod, service and node ranges
+  # Your cluster's pod, Service and node ranges. These are kind's defaults; on EKS, GKE
+  # or AKS read them from the cluster (see Worker security). Do not copy them.
+  clusterCIDRs: [10.244.0.0/16, 10.96.0.0/12, 10.0.0.0/16]
 ```
 
 Then install:
@@ -135,7 +137,7 @@ The chart renders a Role `<fullname>-<release namespace>-workload` and its RoleB
 - pods: get, list, watch, create, patch and delete;
 - Secrets: create only. A worker Secret is owned by its pod, and the garbage collector deletes it with the pod;
 - ServiceAccounts and NetworkPolicies: create and patch;
-- PersistentVolumeClaims: list and delete. The leader uses them once per process, at its first leadership term, to delete the cache volumes of 0.1.0. The grant is still in the chart.
+- PersistentVolumeClaims: list and delete. The leader uses this once per process, at its first leadership term, to remove cache volumes that 0.1.0 created.
 
 When the cache is on, the registry gets a Role `<fullname>-registry-<release namespace>` in each listed namespace, with get, list and watch on `buildkitpools` and pods. It reads them to check each worker that connects.
 
