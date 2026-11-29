@@ -106,7 +106,7 @@ The client makes a new key pair for each allocation, and the controller derives 
 
 Repeat within 3 minutes. The controller deletes an allocation whose caller has not asked for it, by `POST` or `GET`, for 3 minutes, unless it has already answered with the bound allocation. That frees the queue place and the worker of a job that was cancelled before it learned its id. The Action and the script never leave a gap that long while they keep trying.
 
-Here "caller" means the allocation owner: one workflow run attempt for a GitHub token, one pipeline for a GitLab token, one ServiceAccount, or one claim. [Limits and quotas](limits.md#who-counts-as-one-owner) has the details.
+Here "caller" means the allocation owner: one workflow run attempt for a GitHub token, one pipeline for a GitLab token, one ServiceAccount (or one pod, for a pod-bound token), or one claim. [Limits and quotas](limits.md#who-counts-as-one-owner) has the details.
 
 #### Which answers to retry
 

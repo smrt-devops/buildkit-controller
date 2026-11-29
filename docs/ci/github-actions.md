@@ -6,7 +6,7 @@ Before the first run you need three things:
 
 - The controller API on an HTTPS address the runner can reach, such as `https://bk.example.com`. See [Exposure](../install/exposure.md).
 - The GitHub issuer in the chart values: `auth.oidc` with `url: https://token.actions.githubusercontent.com` and `audiences: [buildkit-controller]`. See [Authentication and access rules](../install/authentication.md).
-- A pool whose access rules admit the workflow, such as `ci/amd64` from [`examples/pool-github-oidc.yaml`](../../examples/pool-github-oidc.yaml), which admits pushes to `main` in one organisation.
+- A pool whose access rules admit the workflow, such as `ci/amd64` from [`examples/pool-github-oidc.yaml`](../../examples/pool-github-oidc.yaml), which admits pushes to `main` in one organisation, among other rules.
 
 ## A minimal workflow
 
@@ -22,7 +22,7 @@ jobs:
   image:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: bk
         uses: smrt-devops/buildkit-controller/action@v0.5.0
         with:
@@ -32,6 +32,8 @@ jobs:
 ```
 
 The job needs `permissions: id-token: write`. Without it the Action has no token to send and fails with `OIDC unavailable`.
+
+This workflow trusts only the runner's public certificate roots. That works when the API presents a publicly trusted certificate, for example from a Gateway with a public certificate. With the controller's own CA or a private one, add `ca-cert: ${{ vars.BK_CA }}`, as [Trusting the API certificate](#trusting-the-api-certificate) explains; without it the Action fails with a TLS error.
 
 The Action selects its builder with `docker buildx use`, so later `docker buildx` steps in the job build on the workers without a `--builder` flag. Leave `cache-args` unquoted, so that the shell splits it into one word per flag.
 

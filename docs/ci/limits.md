@@ -40,7 +40,7 @@ An owner may hold or wait for at most 256 allocations of one pool at once. A `PO
 | GitHub Actions token | One workflow run attempt: the issuer, `sub`, `run_id`, `run_attempt` and `job_workflow_ref`. Every job of the run is one owner. |
 | GitLab CI token | One pipeline: the issuer, `sub` and `pipeline_id`. |
 | Any other OIDC token | The issuer and `sub`, plus any of those claims the token carries. |
-| ServiceAccount token | The ServiceAccount: every job that uses it is one owner. |
+| ServiceAccount token | The ServiceAccount: every job that uses its token is one owner. A token bound to a pod (a projected token) makes each pod its own owner. |
 | In-cluster claim | The claim itself. |
 
 An owner can read and release only its own allocations. Another owner's allocation id, or a `publicKey` another owner already used, gets `404 not_found`.

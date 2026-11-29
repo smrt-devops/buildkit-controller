@@ -91,7 +91,7 @@ When a worker is bound, the controller creates the Secret `<claim>-buildkit` in 
 | `tls.crt`, `tls.key` | The allocation's client certificate and key. |
 | `ca.crt` | The CA to trust for the edge. Absent when the edge serves a publicly trusted certificate. |
 
-With an empty `edge.endpoint` (the tunnel default), `endpoint` is `tcp://<edge.serviceName>.<controller namespace>.svc:<edge port>`, never the tunnel path. Pods in the cluster dial the edge Service directly.
+With an empty `edge.endpoint` (the tunnel default), `endpoint` is `tcp://<fullname>.<release namespace>.svc:8444`, the chart's Service and edge port, never the tunnel path. Pods in the cluster dial the edge Service directly.
 
 A pod that reads the Secret before it exists waits: one that takes values with `secretKeyRef` stays in `CreateContainerConfigError`, and one that mounts it stays in `ContainerCreating`, until the controller creates it.
 

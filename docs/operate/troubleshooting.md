@@ -82,7 +82,7 @@ A claim carries one condition, `Bound`, whose reason says why it waits or failed
 
 ## API errors
 
-The API answers every error with `{"error": {"code", "message"}}`. [HTTP API](../reference/http-api.md#errors) lists every code with its status and `Retry-After`. The Action and the curl recipe retry the `5xx` answers by themselves (see [Which answers to retry](../ci/other-ci.md#which-answers-to-retry)), so a job fails on one only when the retries ran out. The API never answers `403` or `429`.
+The controller API answers every error with `{"error": {"code", "message"}}`. [HTTP API](../reference/http-api.md#errors) lists every code with its status and `Retry-After`. The Action and the curl recipe retry the `5xx` answers by themselves (see [Which answers to retry](../ci/other-ci.md#which-answers-to-retry)), so a job fails on one only when the retries ran out. The API never answers `403` or `429`; the `429`s you may see come from the cache registry ([Cache outages](#cache-outages)).
 
 - `401 unauthenticated`. The token is invalid, expired, has the wrong audience, or comes from an issuer that is not configured. Count with `buildkit_auth_total{result}`, not the log: the refusal log is sampled at 10 lines a second. Each line has a `detail` field with a fixed reason text, never token or claim data.
 - `404 pool_not_found`. The pool does not exist, or no access rule matches the caller. The API does not tell the two apart, so pools cannot be probed. Compare the rules with the token's claims.
@@ -114,7 +114,7 @@ A client that cannot connect to the edge usually has a certificate problem. `bui
 
 - `tls_error`: the handshake failed. The client does not trust the edge's CA, or sent no client certificate.
 - `bad_san`: the client certificate names no allocation.
-- `expired`: the allocation's certificate is past its `notAfter`, 5 minutes after `expiresAt`. Raise the TTL for long builds.
+- `expired`: the allocation is past its `expiresAt`, which is also its certificate's `notAfter`, or its worker pod is being deleted. Raise the TTL for long builds.
 - `pod_not_found`, `alloc_mismatch`, `pod_not_ready`: the allocation's worker pod failed a check: it is gone, serves another allocation, or is not ready.
 
 `buildkit_cert_load_errors_total{cert}` counts replicas that cannot load the CA bundle or the edge serving certificate, and `buildkit_cert_not_after_seconds{kind}` shows when each certificate ends. A self-issued edge certificate renews with a third of its 30 days left, so one with under 10 days left has failed to renew: read the replica's logs. With `edge.tls.secretName`, renewing that Secret is yours to do. To see handshake failures, turn on [debug logging](#debug-logging).

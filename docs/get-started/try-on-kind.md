@@ -7,7 +7,7 @@ This page runs the controller on a local [kind](https://kind.sigs.k8s.io/) clust
 
 You need:
 
-- Docker with buildx, kind, `kubectl`, Helm 3 or later, `curl`, `jq` and `openssl`;
+- Docker with buildx, kind, `kubectl`, Helm 3.8 or later, `curl`, `jq` and `openssl`;
 - a checkout of this repository, with the Rust toolchain from `rust-toolchain.toml` (rustup installs it on first use);
 - free local ports 8443 and 8444.
 
@@ -41,6 +41,8 @@ What the flags do:
 - `gateway.enabled=false` renders no routes. kind has no Gateway or load balancer, so you reach the controller through a port-forward.
 - `edge.serverName=localhost` is the name in the controller's serving certificate, which matches the port-forward.
 - `edge.endpoint=tcp://localhost:8444` makes allocations name the edge port directly. The curl recipe below needs this, because it has no tunnel client.
+
+The install prints a warning that `workerNetwork.clusterCIDRs` is empty. That is expected on kind. On a real cluster, list the cluster's pod and Service ranges there, as [Worker security](../install/worker-security.md) explains.
 
 The chart also starts the build cache, a one-pod StatefulSet `buildkit-controller-registry` with a 60Gi volume from the default StorageClass. kind provides one. `kubectl -n buildkit-system get pods` shows both pods.
 
@@ -95,7 +97,9 @@ API=https://localhost:8443 API_CA="$DEMO/ca.pem" POOL=ci/dev \
   sh docs/ci/buildkit-allocate.sh sh -c 'docker buildx build --builder "$BUILDER" --progress plain "$0"' "$DEMO"
 ```
 
-While it runs, `kubectl -n ci get pods` shows the worker `dev-<slot>` and `kubectl -n buildkit-system get bkc` shows its claim. The script prints the cache flags it got; add `$CACHE_ARGS` to the build command to use the cache. The token from `kubectl create token` lasts one hour, and it must still be valid when the script releases the worker.
+While it runs, `kubectl -n ci get pods` shows the worker `dev-<slot>` and `kubectl -n buildkit-system get bkc` shows its claim. The script prints the cache flags it got; add `$CACHE_ARGS` to the build command to use the cache. The token from `kubectl create token` lasts one hour, and it must still be valid when the script releases the worker. For a longer run, write the token to a file and pass `TOKEN_FILE` instead, so the script reads a fresh one at release.
+
+With `$CACHE_ARGS` on the first build, BuildKit prints `ERROR: failed to configure registry cache importer` with `not found`. The cache is empty, so there is nothing to import yet; the build continues, and the second run shows `CACHED` steps.
 
 ## 5. Try the tunnel (optional)
 
@@ -111,6 +115,8 @@ kubectl -n buildkit-system port-forward svc/buildkit-controller 8443:8443 >/dev/
 PF=$!
 ```
 
+If the new port-forward attaches to the old replica while it drains, stop it and start it again once `kubectl -n buildkit-system get pods` shows one controller pod.
+
 Allocations now name `/v1/tunnel` as their endpoint. A GitHub-hosted runner cannot reach a port-forward on your machine, so running the Action against this cluster needs a self-hosted runner on the same machine, with `url: https://localhost:8443` and the content of `$DEMO/ca.pem` as `ca-cert`. [First build on a real cluster](first-build.md) shows the Action against a reachable install.
 
 ## 6. Clean up
@@ -119,6 +125,7 @@ Allocations now name `/v1/tunnel` as their endpoint. A GitHub-hosted runner cann
 kill $PF
 kind delete cluster --name bk
 rm -rf "$DEMO"
+docker rmi buildkit-controller:dev
 ```
 
 Deleting the cluster removes everything the controller made. To remove it from a cluster you keep, see [Uninstall](../install/uninstall.md).
