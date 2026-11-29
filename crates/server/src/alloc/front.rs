@@ -481,7 +481,10 @@ impl Front {
                 () = self.stopping.cancelled() => return c,
                 ev = sub.recv() => match ev {
                     None => return c,
-                    Some(ClaimEvent::Apply(x) | ClaimEvent::Delete(x)) if x.metadata.name.as_deref() != Some(id) => {}
+                    // A tenant claim of the same name in another namespace is another claim.
+                    Some(ClaimEvent::Apply(x) | ClaimEvent::Delete(x))
+                        if x.metadata.name.as_deref() != Some(id)
+                            || x.metadata.namespace.as_deref() != Some(self.namespace.as_str()) => {}
                     Some(ClaimEvent::Delete(_)) => return None,
                     Some(_) => {}
                 },

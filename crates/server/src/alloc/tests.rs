@@ -1672,6 +1672,43 @@ async fn another_callers_id_takes_as_long_as_an_unknown_one() {
     assert_eq!(t.elapsed(), Duration::ZERO);
 }
 
+/// A poll waits on its own claim only: deleting a tenant claim of the same
+/// name in another namespace does not end the wait, and the poll still sees
+/// its claim bind.
+#[tokio::test(start_paused = true)]
+async fn a_same_named_claim_elsewhere_does_not_end_a_wait() {
+    let e = Arc::new(env());
+    let Outcome::Pending(p) = e
+        .front
+        .allocate(&sa("alice"), &post_req(&KEY))
+        .await
+        .unwrap()
+    else {
+        panic!("bound without a pod")
+    };
+    let poll = {
+        let (e, id) = (Arc::clone(&e), p.id.clone());
+        tokio::spawn(async move {
+            e.front
+                .get(&sa("alice"), &id, Duration::from_secs(20))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut twin = e.fake.claim(OWN, &p.id).unwrap();
+    twin.metadata.namespace = Some(POOL_NS.into());
+    let _ = e.fake.tx.send(ClaimEvent::Delete(Arc::new(twin)));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !poll.is_finished(),
+        "the wait ended on another claim's delete"
+    );
+    e.warm(0);
+    e.binder.pass(&key()).await;
+    let r = poll.await.unwrap().unwrap();
+    assert!(matches!(r, Outcome::Bound(_)), "{r:?}");
+}
+
 /// The front refuses no claim for its owner's count: a CI matrix wider than
 /// the pool (4 here) queues instead of failing.
 #[tokio::test(start_paused = true)]
