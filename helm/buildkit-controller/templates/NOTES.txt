@@ -149,9 +149,11 @@ https://token.actions.githubusercontent.com with an audience under auth.oidc.
 {{- if not $watch }}
 
 WARNING: watchNamespaces is empty, so the controller serves pools in every namespace.
-Its ClusterRole can create and delete pods, create Secrets, ServiceAccounts and
-NetworkPolicies, and list and delete PVCs in any namespace, kube-system included, and
-the cache registry can read every pod. A compromised controller can take over the cluster.
+Its ClusterRole grants, in every namespace and kube-system included: get, list, watch,
+create, patch and delete on pods (it can start a pod as any ServiceAccount there and
+change the image of a running one), create on Secrets, create and patch on ServiceAccounts
+(workload-identity annotations too) and NetworkPolicies, and list and delete on PVCs.
+The cache registry can also read every pod. A compromised controller can take over the cluster.
 List the pool namespaces instead:
   helm upgrade {{ .Release.Name }} <chart> -n {{ .Release.Namespace }} --reuse-values \
     --set 'watchNamespaces={ci-builders}'
