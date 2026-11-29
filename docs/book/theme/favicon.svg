@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- A pool of worker boxes. -->
+  <rect width="64" height="64" rx="12" fill="#1f4e79"/>
+  <g fill="none" stroke="#ffffff" stroke-width="4" stroke-linejoin="round">
+    <path d="M10 28 l10 -6 l10 6 l-10 6 z M10 28 v12 l10 6 v-12 M30 28 v12 l-10 6"/>
+    <path d="M34 28 l10 -6 l10 6 l-10 6 z M34 28 v12 l10 6 v-12 M54 28 v12 l-10 6"/>
+    <path d="M22 14 l10 -6 l10 6 l-10 6 z"/>
+  </g>
+</svg>

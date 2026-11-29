@@ -10,12 +10,36 @@ src = "src"
 build-dir = "html"
 create-missing = false
 # The index preprocessor would turn every README.md into index.html without
-# fixing the links to it. mdBook still writes the first page as index.html.
+# fixing the links to it, so the default preprocessors are off and links (for
+# {{#include}}) is turned back on by name. mdBook still writes the first page
+# as index.html.
 use-default-preprocessors = false
 
+[preprocessor.links]
+
+# `cargo xtask docs` runs `mdbook-mermaid install`, which writes the two
+# scripts named in additional-js next to this file.
+[preprocessor.mermaid]
+command = "mdbook-mermaid"
+
 [output.html]
+# `cargo xtask docs --ref <ref>` sets this to /buildkit-controller/<ref>/.
 site-url = "/buildkit-controller/"
 git-repository-url = "https://github.com/smrt-devops/buildkit-controller"
+# Edits always go to main. site.js points generated and pulled pages at their source.
+edit-url-template = "https://github.com/smrt-devops/buildkit-controller/edit/main/docs/{path}"
+input-404 = "404.md"
+smart-punctuation = true
+sidebar-header-nav = true
+theme = "theme"
+additional-css = ["site.css"]
+additional-js = ["mermaid.min.js", "mermaid-init.js", "version.js", "site.js"]
+
+[output.html.search]
+limit-results = 20
+heading-split-level = 2
+boost-title = 2
+boost-hierarchy = 2
 
 # Every page and heading of the old layout, which kept the repository paths.
 # A fragment that is not listed goes to the page's own entry with the same fragment.

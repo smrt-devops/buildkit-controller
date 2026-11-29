@@ -127,8 +127,12 @@ enum Task {
     ClaimVerify,
     /// Soak the certificate lifecycle on a throwaway kind cluster. Runs continuous builds through leaf renewals, a serving certificate swap, a leader failover, and deletion and corruption of the CA Secret.
     Soak,
-    /// Build the documentation site with mdBook into target/book/html. Fails on a broken repository link.
-    Docs,
+    /// Build the documentation site with mdBook and mdbook-mermaid into target/book/html. Fails on a broken link, include, anchor or redirect, and on a page under docs/ that SUMMARY.md does not list.
+    Docs {
+        /// What the site is built from: `main`, or a release tag such as v0.5.0. Sets the repository links, the site URL and the version shown on each page.
+        #[arg(long = "ref", default_value = "main")]
+        git_ref: String,
+    },
     /// Install the chart behind Envoy Gateway with PROXY protocol on, on a throwaway kind cluster, and check that the logs and the per-address caps see client addresses, that a build through the edge works, and that an untrusted pod cannot forge its address.
     ProxyVerify,
     /// Run the end-to-end suite on a kind cluster, exposed through Envoy Gateway. Covers chart install, the Gateway API routes, OIDC and `TokenReview`, builds, an external registry cache, the built-in cache registry for trusted and untrusted callers, the v0.1.0 volume sweep, queueing, a long poll, multi-platform builds and the Envoy extras.
@@ -434,7 +438,7 @@ fn main() -> Result<()> {
         Task::DrainVerify { long } => drain_verify(long),
         Task::ClaimVerify => claim_verify(),
         Task::Soak => soak(),
-        Task::Docs => docs(),
+        Task::Docs { git_ref } => docs(&git_ref),
         Task::ProxyVerify => proxy_verify(),
         Task::E2e => e2e(),
         Task::TunnelVerify { idle_secs } => tunnel_verify(idle_secs),
