@@ -549,8 +549,10 @@ impl Default for Dns {
 }
 
 /// The longest an edge connection can live: the CRD caps `maxTTL` at 24h, and
-/// the allocation cert, whose `notAfter` closes the connection, outlives the
-/// allocation by [`CERT_MARGIN`](crate::alloc::pods::CERT_MARGIN) (5 minutes).
+/// the allocation cert, whose `notAfter` closes the connection, ends exactly at
+/// the allocation's `expires-at`. The 5 minutes on top match
+/// [`CERT_MARGIN`](crate::alloc::pods::CERT_MARGIN), the time a worker cert must
+/// outlive the allocation by, and are headroom only.
 /// The edge allows no skew past `notAfter`. With `shutdown.drainTimeout` unset
 /// this bounds the drain, and the chart sizes the termination grace period from it.
 pub const MAX_CONNECTION_LIFETIME: Duration = Duration::from_mins(24 * 60 + 5);

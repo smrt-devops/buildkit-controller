@@ -610,7 +610,9 @@ fn run(env: &Cluster, work: &Path) -> Result<()> {
     )?;
     // p2's probe connection ends when socat closes; let it go.
     std::thread::sleep(Duration::from_secs(3));
-    // p1 holds one connection; the controller closes it after 10 s idle.
+    // p1 holds one connection that sends no request. At the cap, a new
+    // connection from the same address evicts it rather than being refused,
+    // so the cap shows up as that eviction, logged with p1's PROXY address.
     let accepted_from_p1 = || -> Result<usize> {
         Ok(rig
             .events()?
@@ -637,8 +639,8 @@ fn run(env: &Cluster, work: &Path) -> Result<()> {
     let (p2_first, p2_out) = rig.sh("p2", &rig.passthrough("true"))?;
     let _ = held.wait();
     ensure!(
-        !p1_second,
-        "p1's second connection got through a cap of 1: {p1_out}"
+        p1_second,
+        "p1's second connection did not evict its idle first one: {p1_out}"
     );
     ensure!(
         p2_first,
@@ -647,10 +649,13 @@ fn run(env: &Cluster, work: &Path) -> Result<()> {
     let capped = rig
         .events()?
         .into_iter()
-        .find(|e| e.is("API per-address connection limit reached; closing") && e.ip("peer") == p1)
-        .context("no per-address refusal for p1 in the logs")?;
+        .find(|e| {
+            e.is("API per-address connection limit reached; closed that address's oldest connection with no request yet")
+                && e.ip("peer") == p1
+        })
+        .context("no per-address eviction for p1 in the logs")?;
     println!(
-        "PASS e: api.maxConnectionsPerIp=1 behind Envoy: p1's second connection refused, p2 served at the same time: {capped}"
+        "PASS e: api.maxConnectionsPerIp=1 behind Envoy: p1's second connection evicted its idle first one, p2 served at the same time: {capped}"
     );
     println!("proxy-verify: all scenarios passed");
     Ok(())
