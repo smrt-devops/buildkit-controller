@@ -19,6 +19,7 @@ use tokio::sync::{broadcast, watch};
 use super::backend::{Backend, PatchOutcome, Write};
 use super::certs::MaterialSource;
 use super::claims::{self, reason};
+use super::front::MISS_WAIT;
 use super::metrics::AllocMetrics;
 use super::pods::*;
 use super::{AllocError, BindConfig, Binder, Front, Outcome};
@@ -1134,11 +1135,12 @@ async fn a_repeated_post_follows_the_same_claim() {
     );
 }
 
-/// Another caller presenting the same key gets 403 and learns nothing about
-/// the claim, pending or bound, and the claim is left as it was. A key that
-/// names a claim of another pool is a 400.
+/// Another caller presenting the same key gets the 404 of an unknown
+/// allocation, after the same wait, and learns nothing about the claim,
+/// pending or bound; the claim is left as it was. A key that names a claim of
+/// another pool is a 400.
 #[tokio::test(start_paused = true)]
-async fn a_key_in_use_by_another_caller_is_forbidden() {
+async fn a_key_in_use_by_another_caller_is_not_found() {
     let e = env();
     let req = post_req(&KEY);
     let Outcome::Pending(p) = e.front.allocate(&sa("alice"), &req).await.unwrap() else {
@@ -1146,16 +1148,18 @@ async fn a_key_in_use_by_another_caller_is_forbidden() {
     };
     let rv = |e: &Env| e.fake.claim(OWN, &p.id).unwrap().metadata.resource_version;
     let before = rv(&e);
+    let t = tokio::time::Instant::now();
     assert_eq!(
         e.front.allocate(&sa("mallory"), &req).await,
-        Err(AllocError::Forbidden)
+        Err(AllocError::NotFound)
     );
+    assert_eq!(t.elapsed(), MISS_WAIT);
     assert_eq!(rv(&e), before, "untouched");
     e.warm(0);
     e.binder.pass(&key()).await;
     assert_eq!(
         e.front.allocate(&sa("mallory"), &req).await,
-        Err(AllocError::Forbidden)
+        Err(AllocError::NotFound)
     );
     assert_eq!(claim_names(&e), vec![p.id.clone()]);
     let other = rcgen::KeyPair::generate().unwrap().public_key_pem();
@@ -1637,8 +1641,77 @@ async fn a_lookup_by_id_never_reads_the_api_server() {
     ));
 }
 
-/// The front refuses no claim for its owner's count: a CI matrix wider than
-/// the pool (4 here) queues instead of failing.
+/// Another caller's live id and an unknown id answer the same 404 after the
+/// same wait, so the response time does not tell them apart either.
+#[tokio::test(start_paused = true)]
+async fn another_callers_id_takes_as_long_as_an_unknown_one() {
+    let e = env();
+    let Outcome::Pending(p) = e
+        .front
+        .allocate(&sa("alice"), &post_req(&KEY))
+        .await
+        .unwrap()
+    else {
+        panic!("bound without a pod")
+    };
+    let unknown = new_alloc_id().unwrap().to_string();
+    for id in [&p.id, &unknown] {
+        let t = tokio::time::Instant::now();
+        let r = e.front.get(&sa("mallory"), id, Duration::ZERO).await;
+        assert_eq!((r, t.elapsed()), (Err(AllocError::NotFound), MISS_WAIT));
+        let t = tokio::time::Instant::now();
+        let r = e.front.release(&sa("mallory"), id).await;
+        assert_eq!((r, t.elapsed()), (Err(AllocError::NotFound), MISS_WAIT));
+    }
+    // The owner is answered at once.
+    let t = tokio::time::Instant::now();
+    e.front
+        .get(&sa("alice"), &p.id, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(t.elapsed(), Duration::ZERO);
+}
+
+/// A poll waits on its own claim only: deleting a tenant claim of the same
+/// name in another namespace does not end the wait, and the poll still sees
+/// its claim bind.
+#[tokio::test(start_paused = true)]
+async fn a_same_named_claim_elsewhere_does_not_end_a_wait() {
+    let e = Arc::new(env());
+    let Outcome::Pending(p) = e
+        .front
+        .allocate(&sa("alice"), &post_req(&KEY))
+        .await
+        .unwrap()
+    else {
+        panic!("bound without a pod")
+    };
+    let poll = {
+        let (e, id) = (Arc::clone(&e), p.id.clone());
+        tokio::spawn(async move {
+            e.front
+                .get(&sa("alice"), &id, Duration::from_secs(20))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut twin = e.fake.claim(OWN, &p.id).unwrap();
+    twin.metadata.namespace = Some(POOL_NS.into());
+    let _ = e.fake.tx.send(ClaimEvent::Delete(Arc::new(twin)));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !poll.is_finished(),
+        "the wait ended on another claim's delete"
+    );
+    e.warm(0);
+    e.binder.pass(&key()).await;
+    let r = poll.await.unwrap().unwrap();
+    assert!(matches!(r, Outcome::Bound(_)), "{r:?}");
+}
+
+/// Below [`claims::MAX_OPEN_PER_OWNER`] the front refuses no claim for its
+/// owner's count: a CI matrix wider than the pool (4 here) queues instead of
+/// failing.
 #[tokio::test(start_paused = true)]
 async fn one_owner_may_queue_more_claims_than_the_pool_holds() {
     let e = env();
@@ -1648,6 +1721,42 @@ async fn one_owner_may_queue_more_claims_than_the_pool_holds() {
         assert!(matches!(r, Ok(Outcome::Pending(_))), "{r:?}");
     }
     assert_eq!(claim_names(&e).len(), 6);
+}
+
+/// One owner's open claims of a pool stop at [`claims::MAX_OPEN_PER_OWNER`]:
+/// the next POST is the retryable `pool_exhausted`. A retry of a claim it
+/// already has, another owner, and a claim that has ended do not count.
+#[tokio::test(start_paused = true)]
+async fn one_owner_stops_at_the_open_claim_cap() {
+    let e = env();
+    let alice = sa("alice");
+    let owner = alice.owner();
+    let mut seeded: Vec<String> = (0..claims::MAX_OPEN_PER_OWNER - 1)
+        .map(|_| e.ci_claim(0, &owner))
+        .collect();
+    let last = fresh_key();
+    let r = e.front.allocate(&alice, &post_req(&last)).await;
+    assert!(matches!(r, Ok(Outcome::Pending(_))), "{r:?}");
+    let r = e.front.allocate(&alice, &post_req(&fresh_key())).await;
+    assert!(matches!(r, Err(AllocError::PoolExhausted(_))), "{r:?}");
+    let r = e.front.allocate(&alice, &post_req(&last)).await;
+    assert!(matches!(r, Ok(Outcome::Pending(_))), "retry: {r:?}");
+    let r = e.front.allocate(&sa("bob"), &post_req(&fresh_key())).await;
+    assert!(matches!(r, Ok(Outcome::Pending(_))), "bob: {r:?}");
+    let ended = seeded.pop().unwrap();
+    let mut done = e.fake.claim(OWN, &ended).unwrap();
+    done.status = Some(claims::unbound_status(
+        &done,
+        ClaimPhase::Failed,
+        reason::QUEUE_TIMEOUT,
+        "",
+    ));
+    e.fake.put_claim(done);
+    let r = e.front.allocate(&alice, &post_req(&fresh_key())).await;
+    assert!(
+        matches!(r, Ok(Outcome::Pending(_))),
+        "after one ended: {r:?}"
+    );
 }
 
 /// With nobody else waiting, one owner may fill the whole pool.

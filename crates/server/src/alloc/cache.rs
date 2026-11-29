@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::pods::ptr;
 use super::pool::rules;
-use crate::auth::Identity;
+use crate::auth::{Identity, claim_text};
 use crate::render::{self, ANN_BRANCH_SCOPE, ANN_SCOPE, ANN_TIER};
 
 /// GitHub Actions events whose builds may write the cache by default, when
@@ -171,13 +171,13 @@ fn claim(claims: &serde_json::Map<String, Value>, k: &str) -> Option<String> {
     }
 }
 
-/// Whether the claim `k` is true: GitHub and GitLab send `"true"`.
+/// Whether the claim `k` reads as `true` (GitHub and GitLab send `"true"`),
+/// by the same [`claim_text`] that access rules match.
 fn is_true(claims: &serde_json::Map<String, Value>, k: &str) -> bool {
-    match claims.get(k) {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::String(s)) => s == "true",
-        _ => false,
-    }
+    claims
+        .get(k)
+        .and_then(claim_text)
+        .is_some_and(|s| s == "true")
 }
 
 /// The scope id of `who` in `pool`.
@@ -192,6 +192,13 @@ pub fn scope(pool: &BuildKitPool, who: &Identity) -> String {
 /// scope name under `scope: identity`, so a shared pool scope still keeps
 /// repositories apart), the ref and, for an event that can run code from
 /// forks, the event. Every other caller has none.
+///
+/// A GitHub event of [`READ_ONLY_EVENTS`] whose `ref` is not a pull request's
+/// (`pull_request_target`, `issue_comment`, `workflow_run`, `deployment`,
+/// `deployment_status`: GitHub sets the base or default branch) has none
+/// either. Every fork's run of such an event would share that one scope, so
+/// one fork could push records that the next run, often holding secrets,
+/// pulls. Such a caller only reads the pool's scope.
 #[must_use]
 pub fn branch_scope(pool: &BuildKitPool, who: &Identity) -> Option<String> {
     let Identity::Oidc { claims, .. } = who else {
@@ -204,6 +211,12 @@ pub fn branch_scope(pool: &BuildKitPool, who: &Identity) -> Option<String> {
         Some(Value::String(s)) if !s.is_empty() => s,
         _ => return None,
     };
+    let base_ref_event = claim(claims, "event_name").is_some_and(|e| {
+        READ_ONLY_EVENTS.contains(&e.as_str()) && !git_ref.starts_with("refs/pull/")
+    });
+    if base_ref_event {
+        return None;
+    }
     Some(render::branch_scope_id(
         &scope_name(pool.spec.workers.cache.scope, who),
         &scope_name(CacheScope::Identity, who),

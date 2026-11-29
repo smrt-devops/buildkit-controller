@@ -87,11 +87,19 @@ impl Identity {
     }
 }
 
-/// Claims that tie a CI token to one run of one workflow (GitHub Actions sets
-/// all three). The `sub` of a GitHub token is shared by every run of a
-/// repository and ref, and by every `pull_request` run, so an owner built from
-/// `iss#sub` alone would let one run release another's allocation.
-pub const RUN_CLAIMS: [&str; 3] = ["run_id", "run_attempt", "job_workflow_ref"];
+/// Claims that tie a CI token to one run of one workflow. The `sub` of a
+/// GitHub token is shared by every run of a repository and ref, and by every
+/// `pull_request` run, so an owner built from `iss#sub` alone would let one
+/// run release another's allocation. GitHub Actions sets the first three.
+///
+/// GitLab CI's `sub` (`project_path:<group>/<project>:ref_type:<type>:ref:<ref>`)
+/// is shared the same way, by every pipeline of a project and ref. Its ID
+/// tokens carry `pipeline_id` and `job_id`; `pipeline_id` is the counterpart
+/// of `run_id`, so one GitLab owner is one pipeline, as one GitHub owner is
+/// one run. `job_id` is left out: it would set each job of a pipeline apart,
+/// which GitHub owners do not do either. GitHub sends neither claim, so its
+/// owners are unchanged.
+pub const RUN_CLAIMS: [&str; 4] = ["run_id", "run_attempt", "job_workflow_ref", "pipeline_id"];
 
 /// The OIDC owner string: `oidc:<iss>#<sub>`, then each present [`RUN_CLAIMS`]
 /// claim as `#<name>=<value>` in the order of [`RUN_CLAIMS`]. The issuer, `sub`
@@ -99,6 +107,10 @@ pub const RUN_CLAIMS: [&str; 3] = ["run_id", "run_attempt", "job_workflow_ref"];
 /// callers produce the same string: without the escape in the plain form, sub
 /// `x#run_id=1` with no run claims would equal sub `x` with `run_id` 1. Real
 /// issuers contain neither character, so their owners read unchanged.
+///
+/// An owner longer than [`MAX_OWNER_BYTES`] (a long custom GitHub `sub`, for
+/// one) becomes `oidc:<iss>#%sha256=<hex>`, the hex being the SHA-256 of the
+/// full owner, or `oidc:%sha256=<hex>` if even that is too long.
 fn oidc_owner(issuer: &str, subject: &str, claims: &Map<String, Value>) -> String {
     let run: Vec<(&str, String)> = RUN_CLAIMS
         .iter()
@@ -119,8 +131,44 @@ fn oidc_owner(issuer: &str, subject: &str, claims: &Map<String, Value>) -> Strin
         owner.push('=');
         owner.push_str(&esc(&v));
     }
-    owner
+    if owner.len() <= MAX_OWNER_BYTES {
+        return owner;
+    }
+    // Too long for the claim: keep the issuer readable and fold the rest into
+    // its SHA-256, so the same caller still maps to the same owner. After the
+    // first `#` an unfolded owner has an escaped `sub`, in which `%` is always
+    // followed by `2`, so `%sha256=` cannot occur there.
+    let digest = ring::digest::digest(&ring::digest::SHA256, owner.as_bytes());
+    let hex = digest.as_ref().iter().fold(String::new(), |mut s, b| {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+        s
+    });
+    let folded = format!("oidc:{}#%sha256={hex}", esc(issuer));
+    if folded.len() <= MAX_OWNER_BYTES {
+        folded
+    } else {
+        format!("oidc:%sha256={hex}")
+    }
 }
+
+/// The text of a scalar claim, as access rules and cache tiers compare it: a
+/// string as is, a boolean as `true` or `false`, a number in its JSON form.
+/// Issuers send the same claim either way (GitHub's `ref_protected` is
+/// `"true"`, other issuers send `true`), so a rule written as text must match
+/// both. Arrays, objects and null have none.
+#[must_use]
+pub fn claim_text(v: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    match v {
+        Value::String(s) => Some(s.as_str().into()),
+        Value::Bool(b) => Some(if *b { "true" } else { "false" }.into()),
+        Value::Number(n) => Some(n.to_string().into()),
+        Value::Null | Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+/// The longest owner: the `maxLength` of the claim CRD's `spec.owner`.
+pub const MAX_OWNER_BYTES: usize = 1024;
 
 /// Authentication failure, mapped to the API error table.
 #[derive(Debug, thiserror::Error)]
@@ -260,6 +308,8 @@ pub struct Authenticator<R> {
     review_slots: token_review::ReviewSlots,
     /// Bounds `TokenReview` calls in flight per client address.
     review_peers: crate::edge::PerPeer,
+    /// Bounds `TokenReview` calls per second per client address; off with the in-flight cap.
+    review_peer_rates: Option<token_review::PeerRates>,
 }
 
 impl<R: TokenReviewer> Authenticator<R> {
@@ -317,6 +367,7 @@ impl<R: TokenReviewer> Authenticator<R> {
             reviews: token_review::ReviewCache::default(),
             review_slots: token_review::ReviewSlots::new(DEFAULT_MAX_CONCURRENT_REVIEWS),
             review_peers: crate::edge::PerPeer::new(DEFAULT_MAX_REVIEWS_PER_IP),
+            review_peer_rates: Some(token_review::PeerRates::new()),
         })
     }
 
@@ -328,10 +379,12 @@ impl<R: TokenReviewer> Authenticator<R> {
     }
 
     /// Allows at most `n` `TokenReview` calls in flight for one client address
-    /// (an IPv6 address counts as its /56; 0: no cap), so one source cannot hold every review slot.
+    /// (an IPv6 address counts as its /56), so one source cannot hold every review
+    /// slot, and a fixed share of the review rate. 0 removes both per-address caps.
     #[must_use]
     pub fn with_max_reviews_per_ip(mut self, n: usize) -> Self {
         self.review_peers = crate::edge::PerPeer::new(n);
+        self.review_peer_rates = (n > 0).then(token_review::PeerRates::new);
         self
     }
 
@@ -381,15 +434,19 @@ impl<R: TokenReviewer> Authenticator<R> {
         if let Some(hit) = self.reviews.get(&key, now) {
             return hit;
         }
-        let _peer_slot = match peer {
-            Some(ip) => match self.review_peers.try_take(token_review::review_peer(ip)) {
-                Some(s) => Some(s),
-                None => {
-                    return Err(AuthError::Upstream(
-                        "tokenreview busy for this address".into(),
-                    ));
+        let _peer_slot = match peer.map(token_review::review_peer) {
+            Some(group) => {
+                let busy = || AuthError::Upstream("tokenreview busy for this address".into());
+                let slot = self.review_peers.try_take(group).ok_or_else(busy)?;
+                if self
+                    .review_peer_rates
+                    .as_ref()
+                    .is_some_and(|r| !r.take(group, now))
+                {
+                    return Err(busy());
                 }
-            },
+                Some(slot)
+            }
             None => None,
         };
         let Some(_slot) = self.review_slots.acquire(now) else {
