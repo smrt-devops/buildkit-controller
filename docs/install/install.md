@@ -1,156 +1,182 @@
 # Install the chart
 
-<!-- BRIEF
-Reader: platform engineers. The reference install, after requirements.md.
-Covers:
-- Chart sources: OCI (recommended), the release .tgz, a checkout of the tag. Verifying signatures and provenance.
-- What the chart installs, and the minimal values (edge.serverName, gateway.api.parentRefs, watchNamespaces, auth.oidc).
-- watchNamespaces and the RBAC each mode grants (list it exactly, including the PVC grant that still exists).
-- The config file the chart renders, how bad values fail (exit 2), which keys the chart does not expose.
-- Link every value to reference/helm-values.md and every config key to reference/configuration.md; do not keep a hand
-  values table here (the generated reference replaces the old table moved below).
-Sources moved below: docs/quickstart.md:12-49 (Install, Verify a release), helm/buildkit-controller/README.md:1-24
-(what the chart installs, headline command) and :228-261 (old values table, to delete once the reference covers it),
-docs/operations.md:1-33 (Configuration, Namespace scope).
-Docs audit rows: docs/operations.md:5; docs/operations.md:5, :9, :10, :16; docs/operations.md:22 (two rows);
-docs/operations.md:29 and :177; helm/buildkit-controller/README.md:14-18, :237 (two rows), :10, :21-22, :12;
-review-docs Appendix B (25 keys missing from the old table; jwksUrl and caBundleFile missing from values.yaml).
-Old line numbers refer to commit 7d3a2a5.
--->
+This page is the reference install. Check the [requirements](requirements.md) first, and choose how CI reaches the controller on the [Exposure](exposure.md) page, because that choice sets some of the values below.
 
-<!-- Moved from docs/quickstart.md:12-49. -->
+## Get the chart
 
-## 1. Install
+<a id="1-install"></a>
 
-Each release publishes the chart to GHCR. Wherever a command below says `helm install bk helm/buildkit-controller`, you can install the published chart instead, without a checkout:
+Each release publishes the chart in three forms. They hold the same chart.
 
-```sh
-helm install bk oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.5.0 \
-  -n buildkit-system --create-namespace   # plus the same --set flags as below
-```
+- **The OCI chart (recommended).** `oci://ghcr.io/smrt-devops/charts/buildkit-controller`, with `--version 0.5.0`. It needs no checkout.
+- **The release asset.** `https://github.com/smrt-devops/buildkit-controller/releases/download/v0.5.0/buildkit-controller-0.5.0.tgz`.
+- **A checkout of the release tag.** `git checkout v0.5.0`, then install `helm/buildkit-controller`. A checkout installs the image of its `Chart.yaml` `appVersion`, so check out a tag, not a branch.
 
-The packaged chart is also a release asset:
-
-```sh
-helm install bk https://github.com/smrt-devops/buildkit-controller/releases/download/v0.5.0/buildkit-controller-0.5.0.tgz \
-  -n buildkit-system --create-namespace   # plus the same --set flags as below
-```
-
-A checkout installs the image of its `Chart.yaml` `appVersion`, so check out the release tag (`git checkout v0.5.0`), not a branch.
+The commands on this page use the OCI chart. To use another form, replace the chart reference and drop `--version`.
 
 ### Verify a release
 
-The release workflow signs the image with cosign (keyless, GitHub OIDC) and signs the OCI chart the same way, and attaches build provenance to the image and both forms of the chart. Each release's notes give the image digest and these commands with the values filled in:
+The release workflow signs the image and the OCI chart with cosign (keyless, through GitHub OIDC). It attaches build provenance to the image and to both forms of the chart, and an SPDX SBOM to each platform image. Each release's notes give the digests and these commands with the values filled in:
 
 ```sh
-IMAGE=ghcr.io/smrt-devops/buildkit-controller DIGEST=sha256:<digest from the release notes>
+IMAGE=ghcr.io/smrt-devops/buildkit-controller DIGEST=sha256:<image digest from the release notes>
 cosign verify "$IMAGE@$DIGEST" \
   --certificate-identity https://github.com/smrt-devops/buildkit-controller/.github/workflows/release.yml@refs/tags/v0.5.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 gh attestation verify "oci://$IMAGE@$DIGEST" -R smrt-devops/buildkit-controller
+
 CHART=ghcr.io/smrt-devops/charts/buildkit-controller CHART_DIGEST=sha256:<chart digest from the release notes>
 cosign verify "$CHART@$CHART_DIGEST" \
   --certificate-identity https://github.com/smrt-devops/buildkit-controller/.github/workflows/release.yml@refs/tags/v0.5.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 gh attestation verify "oci://$CHART@$CHART_DIGEST" -R smrt-devops/buildkit-controller
+
 curl -sSfLO https://github.com/smrt-devops/buildkit-controller/releases/download/v0.5.0/buildkit-controller-0.5.0.tgz
 gh attestation verify buildkit-controller-0.5.0.tgz -R smrt-devops/buildkit-controller
 ```
 
-To run exactly the image you verified, pin its digest: `--set image.tag=0.5.0@sha256:<digest>`.
+The SBOM attestations sit on the per-platform image digests, not on the index digest, so `cosign verify-attestation --type spdxjson` takes the digest of the platform you run.
 
-<!-- Moved from helm/buildkit-controller/README.md:3-24. -->
+To run exactly the image you verified, pin its digest with `--set image.tag=0.5.0@sha256:<digest>`.
 
-This chart installs:
+## Prepare the pool namespaces
 
-- both CRDs, `BuildKitPool` and `BuildKitClaim`, from `crds/` (generated by `cargo xtask crdgen`). Helm applies `crds/` on first install only, so an upgrade that changes them applies them by hand first (see [operations.md](upgrade.md#upgrades));
-- one Deployment that runs the API, the mTLS edge and the reconciler (2 replicas by default, one of them the leader), with its config file in a ConfigMap;
-- a Service for the API and edge ports, Gateway API routes to it, and a ClusterIP metrics Service;
-- least-privilege RBAC and a PodDisruptionBudget;
-- with `cache.enabled` (the default), the cache registry: a StatefulSet `<fullname>-registry` with one PVC (or none, with `cache.store.url`), a Service, a NetworkPolicy that admits only worker pods, and a ServiceAccount;
-- optionally a ServiceMonitor and one `BuildKitPool` per `pools` entry.
+Create each namespace that will hold a pool before you install, and label it for privileged pods. The chart writes a Role into each namespace in `watchNamespaces`, and it does not create namespaces.
 
-`values.yaml` documents every value. The operator guide is [docs/operations.md](../operate/troubleshooting.md).
-```
-helm install bk helm/buildkit-controller -n buildkit-system --create-namespace \
-  --set edge.serverName=bk.example.com \
-  --set-json 'gateway.api.parentRefs=[{"name":"bk","namespace":"gateway-system","sectionName":"api"}]' \
-  --set 'auth.oidc[0].url=https://token.actions.githubusercontent.com' \
-  --set 'auth.oidc[0].audiences={buildkit-controller}'
+```sh
+kubectl create namespace ci
+kubectl label namespace ci pod-security.kubernetes.io/enforce=privileged
 ```
 
-`edge.serverName` is required, and so is `gateway.api.parentRefs` (or `gateway.parentRefs`)
-unless `service.type` is `LoadBalancer` or `gateway.enabled` is `false`. `edge.endpoint` is optional: empty (the default) means clients tunnel through the API, and a `tcp://` address means they dial the edge port. The chart ships no OIDC issuer, so without `auth.oidc` only ServiceAccount tokens
-authenticate. `values.schema.json` validates values and rejects keys it does not know, so a misspelled key fails `helm install` instead of being ignored.
+## Install
 
+Write the values into a file. This one serves pools in the `ci` namespace, accepts GitHub Actions tokens, and puts the API on the HTTPS listener `https` of the Gateway `bk` in `gateway-system`:
 
-<!-- Moved from docs/operations.md:3-33. -->
+```yaml
+# values.yaml
+edge:
+  serverName: bk.example.com      # the DNS name clients use; it goes in the serving certificate
+watchNamespaces: [ci]             # pool namespaces; the controller gets a Role in each
+auth:
+  oidc:
+    - url: https://token.actions.githubusercontent.com
+      audiences: [buildkit-controller]
+gateway:
+  api:
+    parentRefs: [{name: bk, namespace: gateway-system, sectionName: https}]
+workerNetwork:
+  clusterCIDRs: [10.244.0.0/16, 10.96.0.0/12, 10.0.0.0/16]   # this cluster's pod, service and node ranges
+```
 
-## Configuration
+Then install:
 
-The chart renders one YAML file from `values.yaml` into a ConfigMap, and the controller reads it. Unknown keys and invalid values stop startup with exit code 2 and a list of every error. There is no live reload. Helm rolls the Deployment when the file changes. Every key is documented in [values.yaml](../../helm/buildkit-controller/values.yaml) and checked by `values.schema.json`, the chart is described in the [Helm README](install.md), and the pool fields are in [architecture.md](../concepts.md#two-crds).
+```sh
+helm install bk oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.5.0 \
+  -n buildkit-system --create-namespace -f values.yaml
+```
 
-Startup validation also refuses:
+The release namespace (`buildkit-system` here) holds the controller and its CA Secret. Never list it in `watchNamespaces`; the chart refuses to render if you do.
 
-- an `edge.handshakeTimeout` or `edge.upstreamConnectTimeout` of zero;
-- a `leaderElection.leaseName` that is not a lowercase DNS-1123 subdomain;
-- a `claims.namespaces` entry that is not a namespace name or is listed twice;
-- the controller's own namespace in `watchNamespaces` or `claims.namespaces`;
-- an `auth.oidc[].url` that contains `?` or `#`. The OIDC URL is compared with the token's `iss` as an exact string, and discovery appends a path to it;
-- a `proxyProtocol.trustedCIDRs` entry shorter than /8 for IPv4 or /32 for IPv6;
-- a `workerNetwork.dns.cidrs` entry that holds a whole protected range (see [Worker egress](worker-security.md#worker-egress));
-- a `leaderElection.leaseDuration` over 10 minutes, a `shutdown.delay` over 1 hour, a `shutdown.drainTimeout` over 48 hours, and any other duration over 366 days.
+[examples/helm-values.yaml](https://github.com/smrt-devops/buildkit-controller/blob/main/examples/helm-values.yaml) is a fuller file. It adds a pool, sizes the per-address caps for a Gateway, and shows a LoadBalancer Service as the alternative to the Gateway.
 
-If `workerNetwork.clusterCIDRs` is empty, the controller starts and logs a warning, because it cannot tell the cluster's addresses from others (see [Worker egress](worker-security.md#worker-egress)).
+> [!WARNING]
+> Without `watchNamespaces`, the controller serves every namespace. The chart then renders a ClusterRole that can create, patch and delete pods, create Secrets, and create and patch ServiceAccounts and NetworkPolicies in every namespace, `kube-system` included. Anyone who takes over the controller can then start pods as any ServiceAccount in the cluster. See [Namespace scope](#namespace-scope).
+
+### Required values
+
+- `edge.serverName` is always required. The chart fails to render without it.
+- `gateway.api.parentRefs`, or `gateway.parentRefs` for both routes, is required unless `service.type` is `LoadBalancer` or `gateway.enabled` is `false`.
+- With a `tcp://` `edge.endpoint`, `gateway.edge.parentRefs` (or `gateway.parentRefs`) is required too, under the same exceptions. The API and the edge then need different listeners: HTTPS for the API and TLS passthrough for the edge. See [Exposure](exposure.md).
+
+The chart ships no OIDC issuer. Without `auth.oidc`, only Kubernetes ServiceAccount tokens authenticate. See [Authentication and access rules](authentication.md).
+
+`values.schema.json` checks every value and refuses keys it does not know, so a misspelt key fails `helm install` instead of being ignored. Every value, its default and its meaning are in the [Helm values reference](../reference/helm-values.md).
+
+### Check the install
+
+```sh
+kubectl -n buildkit-system rollout status deployment/buildkit-controller
+kubectl -n buildkit-system get pods
+```
+
+The install notes that `helm install` prints end with warnings for settings that need attention, such as an empty `watchNamespaces` or `workerNetwork.clusterCIDRs`. Read them before you add pools.
+
+## What the chart installs
+
+Object names start with `<fullname>`, which is `buildkit-controller` unless you set `nameOverride` or `fullnameOverride`. The release name is not part of it, so two releases in one namespace need different `fullnameOverride` values.
+
+- Both CRDs, `BuildKitPool` and `BuildKitClaim`, from `crds/`. Helm applies `crds/` on the first install only. See [Upgrade](upgrade.md) for how to apply them later.
+- A Deployment that runs the API, the mTLS edge and the reconciler. It has 2 replicas by default, and one of them leads. Its config file is in the ConfigMap `<fullname>-config`.
+- A Service for the API and edge ports, and a ClusterIP Service `<fullname>-metrics` for the ops port.
+- Gateway API routes to the Service (unless `gateway.enabled` is `false`).
+- RBAC, described under [Namespace scope](#namespace-scope).
+- A PodDisruptionBudget, when the replica count is above `podDisruptionBudget.minAvailable`.
+- With `cache.enabled` (the default), the cache registry: a one-replica StatefulSet `<fullname>-registry` with one PersistentVolumeClaim (none with `cache.store.url`), its Service, ServiceAccount and RBAC, and a NetworkPolicy. See [Build cache](build-cache.md).
+- Optionally:
+  - a HorizontalPodAutoscaler (`autoscaling.enabled`);
+  - a ServiceMonitor (`metrics.serviceMonitor.enabled`);
+  - Envoy Gateway BackendTrafficPolicies (`gateway.envoy.enabled`);
+  - the objects in `gateway.extraManifests`;
+  - one `BuildKitPool` per `pools` entry.
+
+The controller creates more objects at run time: the CA Secret `<fullname>-ca`, the CA bundle ConfigMap `<fullname>-ca-bundle`, the registry TLS Secret `<fullname>-registry-tls`, the Lease `<fullname>-leader`, and in each pool namespace a ServiceAccount, a NetworkPolicy, worker pods and their Secrets. [Uninstall](uninstall.md) lists what stays behind.
 
 ## Namespace scope
 
-Set `watchNamespaces` to the namespaces that hold pools, for example `watchNamespaces: [ci-builders, team-b-builders]`. The chart then renders a Role and RoleBinding in each listed namespace, and the controller watches pools and worker pods in those namespaces only. A pool in another namespace gets no status and no pods. A pool in the controller's own namespace reports `Ready=False/InvalidSpec` and gets no pods, because its workers could mount the CA Secret. The only cluster-wide grant left is TokenReview, and the release namespace keeps its own Role for the Lease, the CA Secret, Events and the CA bundle ConfigMap. To add a pool namespace, add it to the list and run `helm upgrade`; the controller restarts and picks it up.
+`watchNamespaces` decides where the controller serves pools and how much it may do in the cluster.
 
-The workload Role grants:
+### With `watchNamespaces` set
 
+The controller watches pools and worker pods in the listed namespaces only. A pool in any other namespace gets no status and no pods. To add a pool namespace, create and label it, add it to the list, and run `helm upgrade`. The config changes, so the Deployment rolls and the new replicas pick it up.
+
+The chart renders a Role `<fullname>-<release namespace>-workload` and its RoleBinding in each listed namespace. The Role grants:
+
+- `buildkitpools`: get, list and watch, and patch on `buildkitpools/status`;
 - pods: get, list, watch, create, patch and delete;
-- Secrets: create only (a worker Secret is owned by its pod, and the garbage collector deletes it);
+- Secrets: create only. A worker Secret is owned by its pod, and the garbage collector deletes it with the pod;
 - ServiceAccounts and NetworkPolicies: create and patch;
-- PVCs: list and delete, only for the one-time sweep of 0.1.0 cache volumes;
-- `buildkitpools`: get, list and watch, and patch on their status.
+- PersistentVolumeClaims: list and delete. The leader uses them once per process, at its first leadership term, to delete the cache volumes of 0.1.0. The grant is still in the chart.
 
-The default, `[]`, grants the same through a ClusterRole in every namespace, kube-system included, so anyone who takes over the controller controls the cluster. The cache registry's ServiceAccount then reads every pod in the cluster, including inline environment values, and the registry parses uploads from builds. `helm install` prints a warning in that mode.
+When the cache is on, the registry gets a Role `<fullname>-registry-<release namespace>` in each listed namespace, with get, list and watch on `buildkitpools` and pods. It reads them to check each worker that connects.
 
+### With `watchNamespaces: []` (the default)
 
-<!-- Moved from helm/buildkit-controller/README.md:228-261. -->
+The chart grants the same rights through a ClusterRole and ClusterRoleBinding, in every namespace, `kube-system` included. The registry's ClusterRole lets it read every pod in the cluster, inline environment values included. `helm install` prints a warning in this mode.
 
-## Values
+### Grants in both modes
 
-| Value | Meaning |
-|---|---|
-| `image.repository`, `image.tag` | `ghcr.io/smrt-devops/buildkit-controller`, tag defaults to the chart appVersion. `0.5.0@sha256:<digest>` pins the digest |
-| `replicaCount`, `autoscaling.*` | Deployment size; HPA on CPU (off by default) |
-| `resources` | 100m CPU and 128Mi memory requested, 1536Mi memory limit. Memory need is about 14 MiB plus `edge.maxConnections` times 460 KiB (200 KiB for a `tcp://` connection) plus `edge.maxHandshakes` times 280 KiB, about 1.16 GiB at the defaults, so the limit leaves about 344 MiB of margin. Lower `edge.maxConnections` or `edge.maxHandshakes`, or raise `resources.limits.memory` together with them |
-| `affinity`, `topologySpreadConstraints` | when both are empty, a soft hostname anti-affinity spreads replicas |
-| `podDisruptionBudget.*` | rendered only when replicas exceed `minAvailable` |
-| `watchNamespaces` | namespaces whose pools the controller serves; recommended. The chart renders a Role and RoleBinding in each for pods, Secrets, ServiceAccounts, NetworkPolicies and PVCs (PVCs: `list` and `delete`, only for the one-time sweep of v0.1.0 cache volumes), and only TokenReview stays cluster-wide. Every namespace listed must exist before `helm install`, because the chart creates a Role and RoleBinding in it; the chart does not create namespaces. The list may not include the release namespace (the chart fails to render). The Role in each namespace is named `<fullname>-<release namespace>-workload` and grants `create` on Secrets only; Kubernetes garbage collection deletes a worker Secret with its pod. Pools elsewhere are ignored. `[]` (the default) = every namespace through a ClusterRole that can create pods and Secrets in any namespace, kube-system included; NOTES.txt warns about it |
-| `edge.*` | `endpoint` (empty = tunnel through the API, the default; `tcp://host:port` = clients dial the edge port), `serverName`, `allocationDomain` (needs a `tcp://` endpoint; setting it with an empty endpoint fails the render), `extraNames`, `tls.secretName` (user serving cert, a `kubernetes.io/tls` Secret in the release namespace), `handshakeTimeout` (10s), `maxConnections` (2000 established, sized to the 1536Mi memory limit with `maxHandshakes`), `maxHandshakes` (1024), `maxHandshakesPerIp` (32; 0 = no cap; rendered as 0 behind a Gateway when the matching PROXY protocol is off: `edge.proxyProtocol` with an edge route, `api.proxyProtocol` with a tunnel), `proxyProtocol.enabled` (false), `.trustedCIDRs` (required when enabled), `.headerTimeout` (5s) |
-| `api.*` | `maxConnections` (4096), `maxConnectionsPerIp` (128; 0 = no cap), `proxyProtocol` (as `edge.proxyProtocol`) |
-| `auth.oidc[]` | `url`, `audiences`, `jwksUrl`, and at most one of `caBundle` (inline PEM), `caBundleFile` (path), `caBundleConfigMap: {name, key}` (mounted, sets the file) |
-| `auth.serviceAccount` | `enabled`, `audiences` (never the API server audience), `maxConcurrentReviews` (32), `maxReviewsPerIp` (4; 0 = no cap) |
-| `workerNetwork.*`, `shutdown.*` | the chart copies them into the config. `shutdown.drainTimeout` is unset by default, so a stopping replica waits for its open builds to end (at most 24h5m). The termination grace period is `shutdown.delay` + (`shutdown.drainTimeout`, or 86700 s when unset) + 10 s |
-| `workerNetwork.permittedHosts` | `[]`. Exact `allowHosts` names whose addresses may lie in `clusterCIDRs` or `extraDeniedCIDRs`, or in a family `clusterCIDRs` does not cover. Never opens a link-local, loopback, metadata or NAT64 local-use address. See docs/operations.md, Named hosts |
-| `service.type`, `.annotations`, `.ports`, `.nodePorts` | `ClusterIP` (default, behind a Gateway), `NodePort` or `LoadBalancer`; `loadBalancerClass` only for LoadBalancer, `externalTrafficPolicy` for NodePort and LoadBalancer (default `Local`, which keeps the client address the per-address caps count) |
-| `gateway.enabled`, `gateway.parentRefs` | Gateway API exposure, on by default; `parentRefs` (`{name, namespace, sectionName}`) is required unless `service.type` is `LoadBalancer` or `enabled` is false. See [Exposure](exposure.md#exposure) |
-| `gateway.api.*` | `mode` (`terminate`: HTTPRoute and BackendTLSPolicy; `passthrough`: TLSRoute), `parentRefs`, `hostnames` (default `[edge.serverName]`), `timeouts.request` and `.backendRequest` (60s), `backendTLS.hostname` (default `edge.serverName`), `backendTLS.caCertificateRefs` (default the `<fullname>-ca-bundle` ConfigMap) or `backendTLS.wellKnownCACertificates: System` |
-| `gateway.edge.parentRefs` | listeners of the edge TLSRoute (TLS passthrough only; only with a `tcp://` endpoint) |
-| `gateway.annotations`, `gateway.labels` | added to every Gateway API object |
-| `gateway.envoy.*` | `enabled` (false), `connectTimeout`, `tcpKeepalive`, `proxyProtocol` (false; PROXY protocol v2 to the listeners that read it): Envoy Gateway BackendTrafficPolicies |
-| `gateway.extraManifests` | extra objects (or `tpl` strings) for other implementations |
-| `metrics.port`, `metrics.serviceMonitor.enabled` | ops port (`/healthz`, `/readyz`, `/metrics`) on its own Service; ServiceMonitor `true`, `false` or `auto` (only when the CRD exists) |
-| `cache.enabled` | the built-in cache registry, on by default: a one-replica StatefulSet `<fullname>-registry` with one PVC (none with `cache.store.url`), a Service and a NetworkPolicy that admits worker pods only. `false` removes it, and allocations then carry no cache flags |
-| `cache.maxSize`, `.poolMaxSize`, `.maxBlobSize`, `.maxUploadSize`, `.gcInterval` | `40Gi` for the whole store, `10Gi` for a pool without `spec.workers.cache.maxSize`, `5Gi` for the largest blob, `10Gi` for uploads in progress together, `10m` between garbage collections |
-| `cache.persistence.size`, `.storageClass` | `60Gi`, and `""` for the cluster default. Used only without `cache.store.url`. The volume must hold `maxSize` plus `maxUploadSize`; see [operations.md](build-cache.md#sizing-the-volume) |
-| `cache.resources`, `.podAnnotations`, `.nodeSelector`, `.tolerations`, `.affinity` | scheduling and resources of the registry pod (100m CPU and 128Mi requested, 512Mi memory limit) |
-| `cache.podLabels` | `{}`. Extra labels on the registry pod template, added after the chart labels. String values only |
-| `cache.store.url`, `.options`, `.secretName` | `""` keeps the volume. `s3://`, `gs://` or `az://` plus bucket and prefix keeps the cache in that object store: the StatefulSet then has no volume and `cache.persistence` is ignored. `options` is a map of provider settings, one registry variable `BUILDKIT_CACHE_STORE_OPT_<key>` each; `secretName` names a Secret in the release namespace whose keys join them under the same prefix (for credentials). See [Build cache](build-cache.md#build-cache) |
-| `cache.serviceAccount.annotations` | `{}`. Annotations on the registry ServiceAccount, such as an IRSA role ARN or a GKE or Azure workload-identity annotation |
-| `claims.namespaces` | namespaces where pipelines create their own `BuildKitClaim`s, `[]` by default. The claim CRD is always installed, because every allocation is a claim. The controller serves claims from these namespaces only and gets Secret get, create and delete there only. With `edge.endpoint` empty, in-cluster claims dial the edge Service port, so `service.ports.edge` must stay 8444 (the chart fails otherwise). See [operations.md](../ci/in-cluster.md#in-cluster-claims) |
-| `pools` | list of `{name, namespace, spec}`, one BuildKitPool each; `namespace` is required unless `watchNamespaces` has one entry, must be in `watchNamespaces` when that is set, and must not be the release namespace (the chart fails to render otherwise); namespaces are not created |
+- A ClusterRole for `create` on `tokenreviews`, to check ServiceAccount tokens. This is the only cluster-wide grant when `watchNamespaces` is set.
+- A Role in the release namespace for:
+  - the Lease `<fullname>-leader` (create, and get, list, watch and update by name);
+  - Secrets: create, plus get, list, watch and update on `<fullname>-ca`, get and update on `<fullname>-registry-tls` when the cache is on, and get, list and watch on `edge.tls.secretName` when it is set;
+  - Events: create;
+  - ConfigMaps: create, and patch on `<fullname>-ca-bundle`;
+  - `buildkitclaims`: get, list, watch, create, delete and patch, and get, patch and update on `buildkitclaims/status`. Every API allocation is a claim in the release namespace.
+- For each namespace in `claims.namespaces`, a Role with get, create and delete on Secrets. It also covers `buildkitclaims` when `watchNamespaces` is set; with `watchNamespaces: []`, a ClusterRole grants get, list and watch on `buildkitclaims` and get, patch and update on their status. See [In-cluster claims](../ci/in-cluster.md).
 
+## Configuration
+
+The chart renders one YAML file from the values into the ConfigMap `<fullname>-config`, and the controller reads it at startup. There is no live reload. The Deployment carries a checksum of the file, so any change rolls the pods. Each old replica drains its open builds first, for up to 24 hours and 5 minutes by default (see [Lifecycle and maintenance](../operate/lifecycle.md)).
+
+The [configuration reference](../reference/configuration.md) lists every key of the file, its default, and whether the chart sets it. The chart does not expose `kube.*`, `leaderElection.*` (apart from the Lease name, which it sets to `<fullname>-leader`) or `edge.upstreamConnectTimeout`. They keep their defaults, and the schema refuses them as values.
+
+### How bad values fail
+
+Most mistakes stop `helm install` or `helm upgrade`: the schema refuses unknown keys and wrong types, and the templates fail on contradictions such as `edge.allocationDomain` without a `tcp://` endpoint.
+
+Some checks run only in the controller. It exits with code 2 and the pod goes into `CrashLoopBackOff` when:
+
+- a value fails validation, for example an `auth.oidc[].url` with a `?` or `#`, a `proxyProtocol.trustedCIDRs` entry shorter than /8 (IPv4) or /32 (IPv6), or a duration over its cap. The controller lists every validation error at once;
+- the file does not parse, or holds an unknown key. Parsing stops at the first error;
+- the file cannot be read, or `POD_NAME` or `POD_NAMESPACE` is missing (the chart sets both);
+- the `edge.tls.secretName` Secret is not a valid serving certificate.
+
+Read the reason with `kubectl -n buildkit-system logs deployment/buildkit-controller --previous`.
+
+If `workerNetwork.clusterCIDRs` is empty, the controller starts and logs a warning, because it cannot tell the cluster's addresses from others. See [Worker egress](worker-security.md#worker-egress).
+
+## Next steps
+
+- [Exposure](exposure.md) and [TLS and certificates](tls.md), to finish how clients reach the controller.
+- [Authentication and access rules](authentication.md), then [Designing pools](pools.md) for the first pool.
+- [First build on a real cluster](../get-started/first-build.md), to run a build end to end.
