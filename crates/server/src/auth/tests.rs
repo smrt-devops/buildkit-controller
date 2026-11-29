@@ -1527,6 +1527,52 @@ fn service_account_and_claim_owners_are_unchanged() {
     assert_eq!(claim.owner(), "claim:ci/c#u");
 }
 
+/// The reviewer's probe: a custom GitHub `sub` on a long branch makes an
+/// owner over the claim CRD's limit, which failed every create with 500. It is
+/// now folded into a bounded form that is the same for every token of the run.
+#[test]
+fn an_over_long_owner_is_folded_stably() {
+    let branch = format!("refs/heads/{}", "b".repeat(240));
+    let repo = format!("{}/{}", "o".repeat(39), "r".repeat(100));
+    let wf = format!("{repo}/.github/workflows/build.yml@{branch}");
+    let sub = format!("repo:{repo}:context:{branch}:job_workflow_ref:{wf}");
+    let run = |id: &str| json!({"run_id": id, "run_attempt": "1", "job_workflow_ref": wf});
+    let owner = oidc(&sub, run("12345678901")).owner();
+    assert!(owner.len() <= MAX_OWNER_BYTES, "{}", owner.len());
+    let hex = owner
+        .strip_prefix(&format!("oidc:{GH}#%sha256="))
+        .expect("issuer kept");
+    assert_eq!(hex.len(), 64);
+    assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(owner, oidc(&sub, run("12345678901")).owner());
+    assert_ne!(owner, oidc(&sub, run("12345678902")).owner());
+    // A `sub` that spells the folded form stays apart: its `%` is escaped.
+    let spelled = oidc(&format!("%sha256={hex}"), json!({})).owner();
+    assert_eq!(spelled, format!("oidc:{GH}#%25sha256={hex}"));
+    // An owner at the limit is kept as is.
+    let prefix = format!("oidc:{GH}#").len();
+    let fits = "s".repeat(MAX_OWNER_BYTES - prefix);
+    assert_eq!(oidc(&fits, json!({})).owner().len(), MAX_OWNER_BYTES);
+    // Even an absurd issuer stays within the limit.
+    let id = Identity::Oidc {
+        issuer: format!("https://{}", "i".repeat(2000)),
+        subject: "s".into(),
+        claims: serde_json::Map::new(),
+    };
+    assert!(id.owner().starts_with("oidc:%sha256="));
+    assert!(id.owner().len() <= MAX_OWNER_BYTES);
+}
+
+/// [`MAX_OWNER_BYTES`] is the claim CRD's limit.
+#[test]
+fn owner_limit_matches_the_claim_crd() {
+    use kube::CustomResourceExt as _;
+    let v = serde_json::to_value(buildkit_controller_api::claim::BuildKitClaim::crd()).unwrap();
+    let owner = &v["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+        ["owner"];
+    assert_eq!(owner["maxLength"], json!(MAX_OWNER_BYTES));
+}
+
 /// End to end through signature verification: the run claims of a real token
 /// reach the owner.
 #[tokio::test]

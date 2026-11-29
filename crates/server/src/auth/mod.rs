@@ -99,6 +99,10 @@ pub const RUN_CLAIMS: [&str; 3] = ["run_id", "run_attempt", "job_workflow_ref"];
 /// callers produce the same string: without the escape in the plain form, sub
 /// `x#run_id=1` with no run claims would equal sub `x` with `run_id` 1. Real
 /// issuers contain neither character, so their owners read unchanged.
+///
+/// An owner longer than [`MAX_OWNER_BYTES`] (a long custom GitHub `sub`, for
+/// one) becomes `oidc:<iss>#%sha256=<hex>`, the hex being the SHA-256 of the
+/// full owner, or `oidc:%sha256=<hex>` if even that is too long.
 fn oidc_owner(issuer: &str, subject: &str, claims: &Map<String, Value>) -> String {
     let run: Vec<(&str, String)> = RUN_CLAIMS
         .iter()
@@ -119,8 +123,29 @@ fn oidc_owner(issuer: &str, subject: &str, claims: &Map<String, Value>) -> Strin
         owner.push('=');
         owner.push_str(&esc(&v));
     }
-    owner
+    if owner.len() <= MAX_OWNER_BYTES {
+        return owner;
+    }
+    // Too long for the claim: keep the issuer readable and fold the rest into
+    // its SHA-256, so the same caller still maps to the same owner. After the
+    // first `#` an unfolded owner has an escaped `sub`, in which `%` is always
+    // followed by `2`, so `%sha256=` cannot occur there.
+    let digest = ring::digest::digest(&ring::digest::SHA256, owner.as_bytes());
+    let hex = digest.as_ref().iter().fold(String::new(), |mut s, b| {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+        s
+    });
+    let folded = format!("oidc:{}#%sha256={hex}", esc(issuer));
+    if folded.len() <= MAX_OWNER_BYTES {
+        folded
+    } else {
+        format!("oidc:%sha256={hex}")
+    }
 }
+
+/// The longest owner: the `maxLength` of the claim CRD's `spec.owner`.
+pub const MAX_OWNER_BYTES: usize = 1024;
 
 /// Authentication failure, mapped to the API error table.
 #[derive(Debug, thiserror::Error)]
