@@ -4,10 +4,11 @@
 // ways. Node built-ins only, with its own RFC 6455 framing. It holds no tokens or keys: the one
 // secret-free input is the CA bundle for the WebSocket, in the file BUILDKIT_TUNNEL_CA_FILE names.
 //
-//   node tunnel.js --url <https://host/v1/tunnel> [--url ...]
+//   node tunnel.js [--id <token>] --url <https://host/v1/tunnel> [--url ...]
 //
 // One listener per --url. It prints one JSON line, {"ports":[...]}, once every listener is up, and
-// exits on SIGTERM or SIGINT.
+// exits on SIGTERM or SIGINT. --id is unused here: it marks the command line, so the post step
+// signals this process and not another that later got its pid.
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -267,13 +268,15 @@ async function serve(urls, { ca, host = '127.0.0.1', closeGraceMs, log = () => {
   };
 }
 
+const USAGE = 'usage: tunnel.js [--id <token>] --url <url> [--url <url> ...]';
+
 function main(argv) {
   const urls = [];
   for (let i = 0; i < argv.length; i += 2) {
-    if (argv[i] !== '--url' || !argv[i + 1]) throw new Error('usage: tunnel.js --url <url> [--url <url> ...]');
-    urls.push(argv[i + 1]);
+    if (!['--url', '--id'].includes(argv[i]) || !argv[i + 1]) throw new Error(USAGE);
+    if (argv[i] === '--url') urls.push(argv[i + 1]);
   }
-  if (urls.length === 0) throw new Error('usage: tunnel.js --url <url> [--url <url> ...]');
+  if (urls.length === 0) throw new Error(USAGE);
   // The parent drops its end of these pipes after the first line; a later write must not kill us.
   process.stdout.on('error', () => {});
   process.stderr.on('error', () => {});

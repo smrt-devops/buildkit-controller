@@ -6,7 +6,7 @@ const path = require('node:path');
 const http = require('node:http');
 const https = require('node:https');
 const tls = require('node:tls');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 
 /** Split a comma/newline list, trim, drop empties. */
 function parseList(s) {
@@ -513,12 +513,14 @@ function tunnelUrl(api, endpoint) {
 
 /**
  * Start dist/tunnel.js detached (it outlives this step) with one listener per URL. The child gets
- * no token or key, only the paths of the CA bundle for the WebSocket and of its error log. Resolves {pid, ports} once it has printed
- * its ports; on any failure the child is killed.
+ * no token or key, only the paths of the CA bundle for the WebSocket and of its error log. Resolves {pid, id, ports} once it has printed
+ * its ports; on any failure the child is killed. `id` is a random token on the child's command
+ * line, which `stopForwarder` checks before it signals the pid.
  */
 function startForwarder({ urls, caFile, logFile, timeoutMs = 10000, script = path.join(__dirname, 'tunnel.js') }) {
   return new Promise((resolve, reject) => {
-    const args = [script, ...urls.flatMap((u) => ['--url', u])];
+    const id = crypto.randomBytes(16).toString('hex');
+    const args = [script, '--id', id, ...urls.flatMap((u) => ['--url', u])];
     // The tracking id is not a secret; a self-hosted runner's orphan cleanup finds the process by it.
     const env = {};
     if (caFile) env.BUILDKIT_TUNNEL_CA_FILE = caFile;
@@ -548,16 +550,33 @@ function startForwarder({ urls, caFile, logFile, timeoutMs = 10000, script = pat
       try {
         const { ports } = JSON.parse(out.slice(0, nl));
         if (!Array.isArray(ports) || ports.length !== urls.length || !ports.every((p) => Number.isInteger(p) && p > 0 && p < 65536)) throw new Error('bad ports');
-        settle(resolve, { pid: child.pid, ports });
+        settle(resolve, { pid: child.pid, id, ports });
       } catch { settle(reject, new Error('tunnel forwarder printed an unreadable port line')); }
     });
   });
 }
 
-/** SIGTERM the forwarder with this pid. A missing process is not an error; returns whether one was signalled. */
-function stopForwarder(pid) {
+/**
+ * The argv of process `pid`, from /proc on Linux, else from ps; [] when neither can read it
+ * (the process is gone, or neither is available).
+ */
+function commandLine(pid) {
+  try { return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0'); } catch { /* not Linux, or gone */ }
+  const r = spawnSync('ps', ['-ww', '-o', 'args=', '-p', String(pid)], { encoding: 'utf8' });
+  return r.status === 0 ? r.stdout.trim().split(/\s+/) : [];
+}
+
+/**
+ * SIGTERM the forwarder with this pid and id. Only a process whose command line carries `--id <id>`
+ * is signalled: after a forwarder dies its pid can pass to another process, which is left alone.
+ * A missing process is not an error; returns whether one was signalled.
+ */
+function stopForwarder(pid, id) {
   const n = Number(pid);
-  if (!Number.isInteger(n) || n <= 1) return false;
+  if (!Number.isInteger(n) || n <= 1 || !id) return false;
+  const args = commandLine(n);
+  const at = args.indexOf('--id');
+  if (at < 0 || args[at + 1] !== id) return false;
   try {
     process.kill(n, 'SIGTERM');
     return true;
@@ -570,15 +589,15 @@ function stopForwarder(pid) {
 /**
  * Give every node whose endpoint is a tunnel path a local `tcp://127.0.0.1:<port>` endpoint from one
  * forwarder process, one listener per node. Nodes with a tcp:// endpoint are returned as they are
- * and no process starts when there is no tunnel node. `onStarted(pid)` fires as soon as the
- * forwarder is up, so the caller can record the pid for the post step.
+ * and no process starts when there is no tunnel node. `onStarted(pid, id)` fires as soon as the
+ * forwarder is up, so the caller can record both for the post step.
  */
 async function useTunnels(nodes, { api, caFile, logFile, start = startForwarder, onStarted = () => {} }) {
   const idx = nodes.flatMap((n, i) => (isTunnelEndpoint(n.endpoint) ? [i] : []));
   if (idx.length === 0) return nodes;
   const urls = idx.map((i) => tunnelUrl(api, nodes[i].endpoint));
-  const { pid, ports } = await start({ urls, caFile, logFile });
-  onStarted(pid);
+  const { pid, id, ports } = await start({ urls, caFile, logFile });
+  onStarted(pid, id);
   const out = nodes.slice();
   idx.forEach((i, k) => { out[i] = { ...nodes[i], endpoint: `tcp://127.0.0.1:${ports[k]}` }; });
   return out;

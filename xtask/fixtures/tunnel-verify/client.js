@@ -9,7 +9,7 @@
 //
 // config.json: {"api", "caFile", "builder", "nodes": [{"alloc", "key", "dir", "platforms"}]}, where
 // `alloc` is the allocation response and `key` the private key PEM, both as files. It prints one
-// JSON line, {"pid", "endpoints"}, once the builder exists, and stops the forwarder when its stdin
+// JSON line, {"pid", "id", "endpoints"}, once the builder exists, and stops the forwarder when its stdin
 // ends or on SIGTERM or SIGINT.
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -18,8 +18,9 @@ const path = require('node:path');
 const L = require(path.join(path.resolve(process.argv[2]), 'lib.js'));
 
 let pid;
+let id;
 const stop = (code) => {
-  if (pid) L.stopForwarder(pid);
+  if (pid) L.stopForwarder(pid, id);
   process.exit(code);
 };
 process.on('SIGTERM', () => stop(0));
@@ -34,11 +35,11 @@ async function main() {
     const m = L.writeMaterial(n.dir, a, fs.readFileSync(n.key, 'utf8'));
     return { ...m, endpoint: a.endpoint, serverName: a.serverName, platforms: n.platforms };
   });
-  const nodes = await L.useTunnels(direct, { api: cfg.api, caFile: cfg.caFile, onStarted: (p) => { pid = p; } });
+  const nodes = await L.useTunnels(direct, { api: cfg.api, caFile: cfg.caFile, onStarted: (p, i) => { pid = p; id = i; } });
   for (const args of L.buildxCommands(cfg.builder, nodes)) {
     if (args[1] !== 'use') execFileSync('docker', args, { stdio: ['ignore', 'ignore', 'inherit'] });
   }
-  process.stdout.write(`${JSON.stringify({ pid, endpoints: nodes.map((n) => n.endpoint) })}\n`);
+  process.stdout.write(`${JSON.stringify({ pid, id, endpoints: nodes.map((n) => n.endpoint) })}\n`);
 }
 
 main().catch((e) => {

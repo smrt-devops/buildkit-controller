@@ -444,6 +444,8 @@ struct Builder {
     ports: Vec<u16>,
     /// The forwarder's pid, as the Action saves it in its state.
     forwarder: u64,
+    /// The token on the forwarder's command line, which the post step checks before it signals.
+    forwarder_id: String,
     stdin: Option<ChildStdin>,
     client: Spawned,
 }
@@ -494,10 +496,12 @@ impl Builder {
             nodes.len()
         );
         let forwarder = v["pid"].as_u64().context("no forwarder pid")?;
+        let forwarder_id = v["id"].as_str().context("no forwarder id")?.to_owned();
         Ok(Self {
             name: name.to_owned(),
             ports,
             forwarder,
+            forwarder_id,
             stdin,
             client,
         })
@@ -618,6 +622,7 @@ fn post_step(api: &Api, builder: &Builder, allocs: &[&Alloc]) -> Result<String> 
             .env("STATE_dirs", join(&|a| a.material().display().to_string()))
             .env("STATE_builder", &builder.name)
             .env("STATE_forwarder", builder.forwarder.to_string())
+            .env("STATE_forwarder-id", &builder.forwarder_id)
             .env("STATE_audience", AUD)
             .env("ACTIONS_ID_TOKEN_REQUEST_URL", &stub.url)
             .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", &bearer)

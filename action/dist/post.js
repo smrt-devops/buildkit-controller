@@ -25,7 +25,7 @@ async function run() {
     let ca;
     try { ca = L.readCaFile(caFile); } catch (e) { gha.warning(`CA file: ${e.message}`); }
     if (builder) spawnSync('docker', ['buildx', 'rm', '--force', builder], { encoding: 'utf8' });
-    try { L.stopForwarder(gha.getState('forwarder')); } catch (e) { gha.warning(`tunnel forwarder: ${e.message}`); }
+    try { L.stopForwarder(gha.getState('forwarder'), gha.getState('forwarder-id')); } catch (e) { gha.warning(`tunnel forwarder: ${e.message}`); }
     printForwarderLog(gha.getState('forwarder-log'));
     if (ids.length) {
       const aud = gha.getState('audience');

@@ -81,6 +81,23 @@ test('post is quiet when the forwarder is already gone', { skip }, async (t) => 
   assert.ok(!p.out.includes('::group::'), 'an empty forwarder log prints nothing');
 });
 
+test('post leaves alone a process that got the dead forwarder\'s pid', { skip }, async (t) => {
+  const f = await fixture(t, { endpoint: '/v1/tunnel' });
+  const m = await main({ ...f.env, INPUT_POOLS: 'ci/a' });
+  assert.equal(m.code, 0, m.out);
+  const state = readState(f.env.GITHUB_STATE);
+  assert.match(state['forwarder-id'], /^[0-9a-f]{32}$/);
+  process.kill(Number(state.forwarder), 'SIGKILL');
+  // The pid now names another process of the runner user.
+  const other = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => other.kill('SIGKILL'));
+  const p = await post(f.env, { ...state, forwarder: String(other.pid) });
+  assert.equal(p.code, 0, p.out);
+  await sleep(100);
+  assert.ok(alive(other.pid), 'the other process was not signalled');
+  assert.deepEqual(deletes(f.calls), ['/v1/allocations/id1a']);
+});
+
 test('a failed buildx create still leaves the forwarder pid for post to stop', { skip }, async (t) => {
   const f = await fixture(t, { endpoint: '/v1/tunnel', dockerFails: true });
   const m = await main({ ...f.env, INPUT_POOLS: 'ci/a' });

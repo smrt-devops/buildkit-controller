@@ -47,10 +47,10 @@ test('useTunnels gives each tunnel node its own local port and leaves tcp nodes 
   const started = [];
   const out = await L.useTunnels(nodes, {
     api: 'https://bk.example.com', caFile: '/x/ca.pem', logFile: '/x/fwd.log',
-    start: async (a) => { started.push(a); return { pid: 4242, ports: [5001, 5002] }; },
-    onStarted: (pid) => started.push(pid),
+    start: async (a) => { started.push(a); return { pid: 4242, id: 'f00d', ports: [5001, 5002] }; },
+    onStarted: (pid, id) => started.push(pid, id),
   });
-  assert.deepEqual(started, [{ urls: ['https://bk.example.com/v1/tunnel', 'https://bk.example.com/v1/tunnel'], caFile: '/x/ca.pem', logFile: '/x/fwd.log' }, 4242]);
+  assert.deepEqual(started, [{ urls: ['https://bk.example.com/v1/tunnel', 'https://bk.example.com/v1/tunnel'], caFile: '/x/ca.pem', logFile: '/x/fwd.log' }, 4242, 'f00d']);
   assert.deepEqual(out.map((n) => n.endpoint), ['tcp://127.0.0.1:5001', 'tcp://x.example:1', 'tcp://127.0.0.1:5002']);
   assert.deepEqual(out[0].platforms, ['linux/a']);
   assert.equal(nodes[0].endpoint, '/v1/tunnel', 'input is not modified');
@@ -64,19 +64,37 @@ test('useTunnels starts nothing when every endpoint is tcp://', async () => {
 
 test('startForwarder runs dist/tunnel.js detached, reports its ports, and stopForwarder ends it', async (t) => {
   const f = await L.startForwarder({ urls: ['http://127.0.0.1:1/v1/tunnel', 'http://127.0.0.1:1/v1/tunnel'] });
-  t.after(() => L.stopForwarder(f.pid));
+  t.after(() => L.stopForwarder(f.pid, f.id));
   assert.equal(f.ports.length, 2);
   assert.notEqual(f.ports[0], f.ports[1]);
   assert.ok(alive(f.pid));
   assert.ok(await canConnect(f.ports[0]));
-  assert.equal(L.stopForwarder(f.pid), true);
+  assert.equal(L.stopForwarder(f.pid, f.id), true);
   assert.ok(await waitDead(f.pid));
   assert.equal(await canConnect(f.ports[0]), false);
-  assert.equal(L.stopForwarder(f.pid), false, 'a missing process is not an error');
+  assert.equal(L.stopForwarder(f.pid, f.id), false, 'a missing process is not an error');
 });
 
 test('stopForwarder ignores state that is not a pid', () => {
-  for (const v of ['', undefined, 'abc', '0', '1', '-5', '1.5']) assert.equal(L.stopForwarder(v), false, String(v));
+  for (const v of ['', undefined, 'abc', '0', '1', '-5', '1.5']) assert.equal(L.stopForwarder(v, 'f00d'), false, String(v));
+});
+
+test('stopForwarder signals only the forwarder with its id, not another process holding the pid', async (t) => {
+  const { spawn } = require('node:child_process');
+  // Another process of the runner user, as one that got a dead forwarder's pid would be.
+  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => other.kill('SIGKILL'));
+  const f = await L.startForwarder({ urls: ['http://127.0.0.1:1/v1/tunnel'] });
+  t.after(() => L.stopForwarder(f.pid, f.id));
+  assert.match(f.id, /^[0-9a-f]{32}$/);
+  assert.equal(L.stopForwarder(other.pid, f.id), false, 'not the forwarder');
+  assert.equal(L.stopForwarder(f.pid, 'f'.repeat(32)), false, 'another forwarder id');
+  assert.equal(L.stopForwarder(f.pid, undefined), false, 'no id saved');
+  await sleep(100);
+  assert.ok(alive(other.pid) && alive(f.pid), 'neither was signalled');
+  assert.equal(L.stopForwarder(f.pid, f.id), true);
+  assert.ok(await waitDead(f.pid));
+  assert.ok(alive(other.pid));
 });
 
 test('the forwarder gets the CA file and none of the runner environment, so no token or key', async (t) => {
@@ -88,7 +106,7 @@ process.stdout.write('{"ports":[6001]}\\n'); setInterval(() => {}, 1000);`);
   delete process.env.RUNNER_TRACKING_ID;
   t.after(() => { delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN; if (tracking !== undefined) process.env.RUNNER_TRACKING_ID = tracking; });
   const f = await L.startForwarder({ urls: ['https://a/v1/tunnel'], caFile: '/runner/tmp/ca.pem', script });
-  t.after(() => L.stopForwarder(f.pid));
+  t.after(() => L.stopForwarder(f.pid, f.id));
   const env = JSON.parse(fs.readFileSync(out, 'utf8'));
   assert.equal(env.BUILDKIT_TUNNEL_CA_FILE, '/runner/tmp/ca.pem');
   assert.ok(!JSON.stringify(env).includes('secret-bearer'));
@@ -107,7 +125,7 @@ process.stdout.write('{"ports":[6002]}\\n'); setInterval(() => {}, 1000);`);
     if (tracking === undefined) delete process.env.RUNNER_TRACKING_ID; else process.env.RUNNER_TRACKING_ID = tracking;
   });
   const f = await L.startForwarder({ urls: ['https://a/v1/tunnel'], caFile: '/runner/tmp/ca.pem', script });
-  t.after(() => L.stopForwarder(f.pid));
+  t.after(() => L.stopForwarder(f.pid, f.id));
   const env = JSON.parse(fs.readFileSync(out, 'utf8'));
   assert.equal(env.RUNNER_TRACKING_ID, 'track-7');
   assert.equal(env.BUILDKIT_TUNNEL_CA_FILE, '/runner/tmp/ca.pem');
@@ -123,7 +141,7 @@ L.startForwarder({ urls: ['http://127.0.0.1:1/v1/tunnel'] }).then((f) => console
   const r = spawnSync(process.execPath, ['-e', starter], { encoding: 'utf8', timeout: 20000 });
   assert.equal(r.status, 0, r.stderr);
   const f = JSON.parse(r.stdout);
-  t.after(() => L.stopForwarder(f.pid));
+  t.after(() => L.stopForwarder(f.pid, f.id));
   await sleep(100);
   assert.ok(alive(f.pid));
   assert.ok(await canConnect(f.ports[0]));
@@ -151,7 +169,7 @@ test('the forwarder appends one line per failed open to its log file: time, URL,
   const logFile = path.join(scratch(t), 'fwd.log');
   const url = 'http://127.0.0.1:1/v1/tunnel';
   const f = await L.startForwarder({ urls: [url], logFile });
-  t.after(() => L.stopForwarder(f.pid));
+  t.after(() => L.stopForwarder(f.pid, f.id));
   assert.ok(!fs.existsSync(logFile), 'nothing is written before a failure');
   const s = net.connect({ port: f.ports[0], host: '127.0.0.1' });
   s.on('error', () => {});

@@ -95,7 +95,11 @@ async function run() {
   const logFile = path.join(root, `buildkit-tunnel-${ids[0]}.log`);
   const nodes = await L.useTunnels(direct, {
     api, caFile, logFile,
-    onStarted: (pid) => { gha.saveState('forwarder', String(pid)); gha.saveState('forwarder-log', logFile); },
+    onStarted: (pid, id) => {
+      gha.saveState('forwarder', String(pid));
+      gha.saveState('forwarder-id', id);
+      gha.saveState('forwarder-log', logFile);
+    },
   });
   L.createBuilder(builder, nodes, docker, () => gha.saveState('builder', builder));
 
