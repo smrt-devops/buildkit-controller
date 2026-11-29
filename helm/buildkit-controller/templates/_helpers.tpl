@@ -138,30 +138,44 @@ longest edge connection lifetime (24h maxTTL cap + 5m cert margin = 86700 s). */
 {{/*
 Helm skips crds/ when the CRDs exist: on an upgrade, or on an install over CRDs that an
 earlier release left. Against a cluster, fail when a served CRD predates this chart: the
-API server would prune the new fields, so pools would lose cache.writers and every API
-claim its publicKey. Probes: a field each CRD gained in 0.2.0. Offline renders (helm template) see no CRDs and skip the check.
+API server would prune the new fields: a pool would silently lose the `exclude` lists of
+its access rules and cache writers (admitting callers they were meant to refuse) and its
+egress `allowHosts`, and every API claim its publicKey. Offline renders (helm template)
+see no CRDs and skip the check.
+
+The probes are the fields added after the first CRD release, the newest last, so any CRD
+older than one of them is refused. When a CRD schema gains a field, add a probe to
+bkc.crdCheck; `cargo xtask helm-test` fails until the field has been reviewed.
 */}}
 {{- define "bkc.crdGuard" -}}
 {{- $pools := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "buildkitpools.buildkit.smrt-devops.net" -}}
 {{- if $pools -}}
   {{- $claims := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "buildkitclaims.buildkit.smrt-devops.net" -}}
-  {{- $poolOk := false -}}
-  {{- range $pools.spec.versions -}}
-    {{- if eq .name "v1alpha1" -}}
-      {{- $cache := dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "workers" "properties" "cache" "properties" dict . -}}
-      {{- $poolOk = hasKey $cache "writers" -}}
-    {{- end -}}
+  {{- include "bkc.crdCheck" (dict "pools" $pools "claims" $claims) -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Fails unless the served pool and claim CRDs (the dict keys pools and claims) carry every probed field. */}}
+{{- define "bkc.crdCheck" -}}
+{{- $poolOk := false -}}
+{{- range (dig "spec" "versions" list .pools) -}}
+  {{- if eq .name "v1alpha1" -}}
+    {{- $spec := dig "schema" "openAPIV3Schema" "properties" "spec" "properties" dict . -}}
+    {{- $poolOk = and
+        (hasKey (dig "access" "properties" "rules" "items" "properties" "oidc" "properties" dict $spec) "exclude")
+        (hasKey (dig "network" "properties" "egress" "properties" dict $spec) "allowHosts")
+        (hasKey (dig "workers" "properties" "cache" "properties" "writers" "items" "properties" "oidc" "properties" dict $spec) "exclude") -}}
   {{- end -}}
-  {{- $claimOk := false -}}
-  {{- range (dig "spec" "versions" list $claims) -}}
-    {{- if eq .name "v1alpha1" -}}
-      {{- $spec := dig "schema" "openAPIV3Schema" "properties" "spec" "properties" dict . -}}
-      {{- $claimOk = hasKey $spec "publicKey" -}}
-    {{- end -}}
+{{- end -}}
+{{- $claimOk := false -}}
+{{- range (dig "spec" "versions" list .claims) -}}
+  {{- if eq .name "v1alpha1" -}}
+    {{- $spec := dig "schema" "openAPIV3Schema" "properties" "spec" "properties" dict . -}}
+    {{- $claimOk = hasKey $spec "publicKey" -}}
   {{- end -}}
-  {{- if not (and $poolOk $claimOk) -}}
-    {{- fail "the BuildKitPool or BuildKitClaim CRD in this cluster is older than this chart. Helm does not upgrade crds/, so apply them first: kubectl apply --server-side --force-conflicts -f helm/buildkit-controller/crds/ (see docs/operations.md, Upgrades)" -}}
-  {{- end -}}
+{{- end -}}
+{{- if not (and $poolOk $claimOk) -}}
+  {{- fail "the BuildKitPool or BuildKitClaim CRD in this cluster is older than this chart. Helm does not upgrade crds/, so apply them first: kubectl apply --server-side --force-conflicts -f helm/buildkit-controller/crds/ (see docs/operations.md, Upgrades)" -}}
 {{- end -}}
 {{- end -}}
 
