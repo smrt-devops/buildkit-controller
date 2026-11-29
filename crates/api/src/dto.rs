@@ -227,13 +227,14 @@ pub enum ErrorCode {
     InvalidRequest,
     /// HTTP 401 for a missing or invalid token.
     Unauthenticated,
-    /// HTTP 403 when a caller reads or releases an allocation it does not own, or
-    /// sends a `publicKey` that already names another caller's allocation. A caller that
-    /// matches no access rule gets [`ErrorCode::PoolNotFound`] instead, so callers cannot probe for pools.
+    /// HTTP 403. The allocation API no longer sends it: another caller's allocation, named by id
+    /// or by `publicKey`, gets [`ErrorCode::NotFound`], and a caller that matches no access
+    /// rule gets [`ErrorCode::PoolNotFound`], so callers cannot probe for either.
     Forbidden,
     /// HTTP 404 when the pool is not in the store, is outside the watched scope, or no access rule matches the caller.
     PoolNotFound,
-    /// HTTP 404 for an unknown, released or expired allocation, or an unknown path.
+    /// HTTP 404 for an unknown, released or expired allocation, another caller's
+    /// allocation (by id, or by a `publicKey` it already uses), or an unknown path.
     NotFound,
     /// HTTP 413 when the body is over 16 KiB.
     PayloadTooLarge,

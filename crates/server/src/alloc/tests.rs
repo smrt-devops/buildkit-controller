@@ -1135,11 +1135,12 @@ async fn a_repeated_post_follows_the_same_claim() {
     );
 }
 
-/// Another caller presenting the same key gets 403 and learns nothing about
-/// the claim, pending or bound, and the claim is left as it was. A key that
-/// names a claim of another pool is a 400.
+/// Another caller presenting the same key gets the 404 of an unknown
+/// allocation, after the same wait, and learns nothing about the claim,
+/// pending or bound; the claim is left as it was. A key that names a claim of
+/// another pool is a 400.
 #[tokio::test(start_paused = true)]
-async fn a_key_in_use_by_another_caller_is_forbidden() {
+async fn a_key_in_use_by_another_caller_is_not_found() {
     let e = env();
     let req = post_req(&KEY);
     let Outcome::Pending(p) = e.front.allocate(&sa("alice"), &req).await.unwrap() else {
@@ -1147,16 +1148,18 @@ async fn a_key_in_use_by_another_caller_is_forbidden() {
     };
     let rv = |e: &Env| e.fake.claim(OWN, &p.id).unwrap().metadata.resource_version;
     let before = rv(&e);
+    let t = tokio::time::Instant::now();
     assert_eq!(
         e.front.allocate(&sa("mallory"), &req).await,
-        Err(AllocError::Forbidden)
+        Err(AllocError::NotFound)
     );
+    assert_eq!(t.elapsed(), MISS_WAIT);
     assert_eq!(rv(&e), before, "untouched");
     e.warm(0);
     e.binder.pass(&key()).await;
     assert_eq!(
         e.front.allocate(&sa("mallory"), &req).await,
-        Err(AllocError::Forbidden)
+        Err(AllocError::NotFound)
     );
     assert_eq!(claim_names(&e), vec![p.id.clone()]);
     let other = rcgen::KeyPair::generate().unwrap().public_key_pem();

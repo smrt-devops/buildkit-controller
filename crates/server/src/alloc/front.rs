@@ -178,7 +178,8 @@ impl Front {
 
     /// Create `claim`, or find the claim of the same name (the same key) that
     /// an earlier `POST` created: `Ok(None)` when created. Another caller's
-    /// claim is [`AllocError::Forbidden`] and reveals nothing about it.
+    /// claim is [`AllocError::NotFound`], as `GET` answers for it, and reveals
+    /// nothing about it.
     async fn create_or_find(
         &self,
         who: &Identity,
@@ -193,7 +194,7 @@ impl Front {
                 let c = match self.owned(who, &id, sub).await {
                     // Deleted since the create: the client's next try makes it anew.
                     Err(AllocError::NotFound) => return Err(AllocError::UpstreamError),
-                    r => r?,
+                    r => r.map_err(hide_owner)?,
                 };
                 if c.spec.pool_ref != pool {
                     return Err(AllocError::InvalidRequest(
@@ -640,8 +641,9 @@ fn pending(id: &str, position: Option<u32>) -> Outcome {
     })
 }
 
-/// `GET` and `DELETE` answer 404 for another caller's allocation, as for
-/// one that does not exist, so a leaked id tells nobody else whether it is live.
+/// `GET`, `DELETE` and a `POST` with its key answer 404 for another caller's
+/// allocation, as for one that does not exist, so a leaked id or key tells
+/// nobody else whether it is live.
 fn hide_owner(e: AllocError) -> AllocError {
     match e {
         AllocError::Forbidden => AllocError::NotFound,
