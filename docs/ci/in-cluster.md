@@ -1,95 +1,144 @@
 # In-cluster claims
 
-<!-- BRIEF
-Reader: pipeline authors on Tekton, Argo or any pod in the cluster.
-Covers: enabling claims.namespaces, the pool rule for claims, creating a BuildKitClaim, reading the Secret, running
-buildctl or buildx with it, the claim phases and conditions (link to reference/buildkitclaim.md and
-reference/conditions-and-labels.md), expiry and cleanup. Show examples/claim-pod.yaml inline with {{#include}}.
-Sources moved below: docs/architecture.md:172-194 (BuildKitClaim), docs/operations.md:600-654 (In-cluster claims).
-Docs audit rows: examples/claim-pod.yaml:21.
-Old line numbers refer to commit 7d3a2a5.
--->
+A pipeline that runs in the cluster, such as Tekton, Argo Workflows or a plain pod, can get a worker without the HTTP API. It creates a `BuildKitClaim` in its own namespace, and the controller answers with a Secret that holds the endpoint and the credentials. No token, no key generation and no polling are needed.
 
-<!-- Moved from docs/architecture.md:172-194. -->
+Every allocation is a claim. The API creates claims in the controller's namespace for CI callers, and those need no setup. This page is about claims that pipelines create in their own namespaces, which are off until you list those namespaces.
 
-## BuildKitClaim
+## 1. Serve the namespace
 
-A claim is the record of one allocation. Two kinds exist.
-
-- CI claims. The API creates them in the controller's namespace, named after the allocation id, with the caller's `publicKey` and `owner`. Callers use the HTTP API, never the claim.
-- In-cluster claims. A pipeline such as Tekton or Argo creates one in its own namespace and reads the credentials from a Secret, with no HTTP API. This part is opt-in: list the namespace in `claims.namespaces` (see [operations.md](in-cluster.md#in-cluster-claims)).
+List each pipeline namespace in the chart value `claims.namespaces` and upgrade the release:
 
 ```yaml
-apiVersion: buildkit.smrt-devops.net/v1alpha1
-kind: BuildKitClaim
-metadata: {name: build-42, namespace: ci}
+claims:
+  namespaces: [apps]
+```
+
+The chart then grants the controller what it needs, and nothing more:
+
+- read and status write on `buildkitclaims` across namespaces. With `watchNamespaces` set, it gets these as a Role in each `claims.namespaces` namespace instead;
+- Secret `get`, `create` and `delete` through a Role in each listed namespace only.
+
+A claim in a namespace that is not listed fails with reason `NamespaceNotServed`. With `watchNamespaces` set, a claim in an unlisted namespace is not seen at all and gets no status. The release namespace is refused: the API's own claims live there.
+
+## 2. Admit the namespace in a pool
+
+A pool admits claims only through an access rule that names their namespaces:
+
+```yaml
 spec:
-  poolRef: {namespace: buildkit, name: default}
-  ttl: 30m             # optional, the pool's allocation.defaultTTL when unset
-  queueTimeout: 5m     # optional, the pool's allocation.queueTimeout when unset
-  cacheKey: app-main   # optional, same meaning as in the API
-  cache: auto          # optional: auto or none
+  access:
+    rules:
+      - claims: {namespaces: [apps]}
 ```
 
-The spec is immutable, so a different builder is a different claim. The leader binds both kinds through the same queue. `kubectl get bkc -A` shows the pool, the phase, the Secret and the expiry; sorted by creation time it lists the queue in order. An in-cluster claim must be admitted by a pool access rule `claims: {namespaces: [...]}`. A claim's identity is its namespace, name and UID, which the API server sets, so a tenant cannot forge another namespace. A claim for a pool that is missing or does not admit its namespace fails with reason `PoolNotFound`. A claim under 30 seconds old stays Pending with that reason first, so a pool that is created together with the claim has time to appear.
-
-When the worker is ready the controller creates a Secret `<claim>-buildkit` owned by the claim with `tls.crt`, `tls.key`, `ca.crt` (omitted when the edge uses public roots), `endpoint` and `server-name`, and sets `status.phase` to `Bound`. With `edge.endpoint` empty, the Secret's `endpoint` is `tcp://<edge.serviceName>.<controller namespace>.svc:<edge port>`, never the tunnel path. A claim ends as `Expired` at `status.expiresAt` or `Lost` if its worker pod disappears (the controller does not rebind it). A claim that cannot be served is `Failed`. All three are final: delete the claim and create a new one. Deleting a claim deletes its Secret, and the controller releases the worker within a few seconds.
-
-
-<!-- Moved from docs/operations.md:600-654. -->
-
-## In-cluster claims
-
-Every allocation is a `BuildKitClaim` ([architecture.md](in-cluster.md#buildkitclaim)), so the claim CRD is always installed and the controller serves the claims the API creates in its own namespace. `claims.namespaces` is only for pipelines that create claims in their own namespaces. It is empty by default.
-
-With `edge.endpoint` empty, the Secret of an in-cluster claim carries `tcp://<edge.serviceName>.<controller namespace>.svc:<edge port>`, never the tunnel path: in-cluster clients dial the edge port on the Service directly.
-
-List those namespaces in `claims.namespaces` to start serving their claims and to grant the controller `buildkitclaims` read and status write across namespaces. Secret `get`, `create` and `delete` are granted by a
-Role in each listed namespace only, and a claim from any other namespace fails
-with `NamespaceNotServed`. With `watchNamespaces` set, the claim read and status rights are
-Roles in each `claims.namespaces` namespace as well, and a claim in any other namespace is
-ignored: it gets no status, not `NamespaceNotServed`.
-
-A pool admits claims only through an access rule naming their namespaces:
+Who in that namespace may create claims is ordinary RBAC. Give the pipeline's ServiceAccount a Role like this one:
 
 ```yaml
-access:
-  rules:
-  - claims: {namespaces: [ci]}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: buildkit-claims, namespace: apps}
+rules:
+  - apiGroups: [buildkit.smrt-devops.net]
+    resources: [buildkitclaims]
+    verbs: [get, list, watch, create, delete]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get]
 ```
 
-Who in that namespace may create claims is ordinary RBAC on
-`buildkitclaims`. Cap the number of claims with a ResourceQuota:
+The `secrets` rule is only needed when the pipeline reads the Secret through the API. A pod that mounts it needs no rule for that.
+
+Cap the number of claims in a namespace with a ResourceQuota:
 
 ```yaml
 apiVersion: v1
 kind: ResourceQuota
-metadata: {name: claims, namespace: ci}
+metadata: {name: claims, namespace: apps}
 spec:
   hard: {count/buildkitclaims.buildkit.smrt-devops.net: "10"}
 ```
 
-The controller honours the `owner`, `cacheScope` and `cacheTier` fields of a claim only in its own namespace, so a tenant who can create claims cannot pass as a CI identity, borrow another scope's cache or write a cache the pool does not let it write. Without a `publicKey`, the controller generates the key and writes the Secret `<claim>-buildkit`.
+<a id="buildkitclaim"></a>
 
-`kubectl get bkc -A` shows each claim's phase. The `Bound` condition's reason
-says why a claim waits or failed:
+## 3. Create a claim and build
 
-| Reason | Meaning | Action |
-|---|---|---|
-| `Queued` | No free worker; the claim waits in the pool queue | Raise `scaling.max` or wait |
-| `QueueTimeout` | The claim was still pending at its `queueTimeout`. It is `Failed` | Raise `scaling.max` or the timeout, then recreate the claim |
-| `PoolNotReady`, `CAUnavailable` | Transient; retried | Check the pool's conditions and controller logs |
-| `PoolNotFound` | Pool missing or no `claims` rule names this namespace. A claim younger than 30 s stays Pending with this reason, so a pool created just after the claim is found | Fix `poolRef` or the pool's access rules, then recreate the claim |
-| `InvalidRequest` | `ttl` above the pool's `maxTTL`, or a `queueTimeout`, key or cache choice the pool does not allow | Recreate with valid values |
-| `NamespaceNotServed` | The claim's namespace is not in `claims.namespaces` | Add the namespace to `claims.namespaces` and upgrade, then recreate the claim |
-| `SecretConflict` | A Secret `<claim>-buildkit` exists and the claim does not own it | Rename the claim or remove the Secret |
-| `Expired` | The TTL ran out and the Secret was deleted | Delete the claim and create a new one |
-| `WorkerLost` | The worker pod was deleted, evicted or failed before expiry; the Secret was deleted. The controller does not rebind, because the client holds a certificate for a pod that is gone | Delete the claim and create a new one |
-| `SecretRejected` | The API server refused to create the claim Secret with a final error (a 4xx other than 401, 409 and 429), for example an admission policy. The controller retires the worker first | Fix the policy or the Secret settings, then recreate the claim |
+This example creates a claim for the pool `ci/minimal` from [`examples/pool-minimal.yaml`](../../examples/pool-minimal.yaml), with the rule above added, and a pod that builds through it with `buildctl`:
 
-Metrics: `buildkit_claims{phase}`, `buildkit_claim_reconciles_total{result}` and `buildkit_pool_waiting`.
-Allocations for claims also count in `buildkit_allocations_total`.
+```yaml
+{{#include ../../examples/claim-pod.yaml}}
+```
 
-A deleted claim's worker is released within a few seconds by the leader's tidy pass (every 2 seconds); if the controller is down at the time, the next leader releases it, and
-the TTL bounds the leak in any case. The leader deletes finished CI claims 10 minutes after they end. In-cluster claims stay until their owner deletes them. Emptying `claims.namespaces` keeps every claim and claim Secret in tenant namespaces. Nothing reconciles them, and workers expire at their TTL. Delete
-the claims to remove them.
+The claim's spec is immutable, so a different builder is a different claim. Its fields:
+
+| Field | Meaning |
+|---|---|
+| `poolRef` | The pool's namespace and name. Required. |
+| `ttl` | Lifetime of the allocation, such as `30m`. At least 60 s, at most the pool's `allocation.maxTTL`. Defaults to the pool's `allocation.defaultTTL`. |
+| `queueTimeout` | How long the claim may wait in the queue. At most the pool's `allocation.maxQueueTimeout`. Defaults to the pool's `allocation.queueTimeout`. |
+| `cacheKey` | Cache tag, with the same rules as the API's `cacheKey`. Defaults to the pool name. |
+| `cache` | `auto` (the default) or `none`. |
+
+[BuildKitClaim](../reference/buildkitclaim.md) lists every field. The controller honours `owner`, `cacheScope` and `cacheTier` only for claims in its own namespace, so a tenant who can create claims cannot pass as a CI identity, borrow another scope's cache, or write a cache the pool does not let it write. A claim in a pipeline namespace is its own owner, `claim:<namespace>/<name>#<uid>`. The API server sets the namespace and the UID, so a tenant cannot forge another namespace.
+
+### The Secret
+
+When a worker is bound, the controller creates the Secret `<claim>-buildkit` in the claim's namespace, owned by the claim, and sets the claim's phase to `Bound`. The Secret holds:
+
+| Key | Content |
+|---|---|
+| `endpoint` | The edge address, `tcp://...`. |
+| `server-name` | The TLS server name of the edge. |
+| `tls.crt`, `tls.key` | The allocation's client certificate and key. |
+| `ca.crt` | The CA to trust for the edge. Absent when the edge serves a publicly trusted certificate. |
+
+With an empty `edge.endpoint` (the tunnel default), `endpoint` is `tcp://<edge.serviceName>.<controller namespace>.svc:<edge port>`, never the tunnel path. Pods in the cluster dial the edge Service directly.
+
+A pod that reads the Secret before it exists waits: one that takes values with `secretKeyRef` stays in `CreateContainerConfigError`, and one that mounts it stays in `ContainerCreating`, until the controller creates it.
+
+With buildx instead of `buildctl`, build the builder from the same files. Leave out `cacert=` when the Secret has no `ca.crt`:
+
+```sh
+docker buildx create --name claim --driver remote \
+  --driver-opt cacert=/certs/ca.crt,cert=/certs/tls.crt,key=/certs/tls.key,servername="$BUILDKIT_SERVER_NAME" \
+  "$BUILDKIT_HOST"
+docker buildx build --builder claim .
+```
+
+### Tekton and Argo Workflows
+
+Create the claim in a step before the build, wait for it to bind, then mount its Secret in the build step:
+
+```sh
+kubectl -n apps create -f claim.yaml
+kubectl -n apps wait bkc/build-42 --for=jsonpath='{.status.phase}'=Bound --timeout=5m
+```
+
+In Argo Workflows a `resource` template can create the claim with `successCondition: status.phase == Bound`. Delete the claim in a final step that always runs, such as a Tekton `finally` task or an Argo exit handler, so the worker is released as soon as the build ends.
+
+## Phases and conditions
+
+`kubectl get bkc -n apps` shows each claim's pool, phase, Secret and expiry. A claim carries one condition, `Bound`, and its reason says why a claim waits or failed:
+
+| Reason | Phase | Meaning | What to do |
+|---|---|---|---|
+| `Queued` | `Pending` | No free worker. The claim waits in the pool's queue. | Wait, or raise `scaling.max`. |
+| `PoolNotReady`, `CAUnavailable` | `Pending` | A transient condition. The controller retries. | Check the pool's conditions and the controller logs. |
+| `PoolNotFound` | `Pending`, then `Failed` | The pool is missing, or no `claims` rule names this namespace. A claim stays `Pending` with this reason for its first 30 s, so a pool created together with the claim is found. | Fix `poolRef` or the pool's rules, then create a new claim. |
+| `QueueTimeout` | `Failed` | The claim was still pending at its queue timeout. | Raise `scaling.max` or the timeout, then create a new claim. |
+| `InvalidRequest` | `Failed` | A `ttl` outside the pool's bounds, or a `queueTimeout`, key or cache choice the pool does not allow. | Create a new claim with valid values. |
+| `NamespaceNotServed` | `Failed` | The namespace is not in `claims.namespaces`. | Add it and upgrade, then create a new claim. |
+| `SecretConflict` | `Failed` | A Secret `<claim>-buildkit` exists that the claim does not own. | Rename the claim or remove the Secret. |
+| `SecretRejected` | `Failed` | The API server refused the Secret with a final error, a 4xx other than 401, 409 and 429, for example from a quota or an admission policy. The controller retires the worker first. | Fix the policy, then create a new claim. |
+| `Allocated` | `Bound` | A worker is bound and the Secret exists. | Build. |
+| `Expired` | `Expired` | The TTL ran out. The Secret is deleted. | Create a new claim. |
+| `WorkerLost` | `Lost` | The worker pod was deleted, evicted or failed before expiry. The Secret is deleted. The controller does not rebind, because the client holds a certificate for a pod that is gone. | Create a new claim. |
+
+`Expired`, `Lost` and `Failed` are final. [Conditions, labels and timers](../reference/conditions-and-labels.md#claim-phases) lists every phase and reason.
+
+## Expiry and cleanup
+
+Deleting a claim deletes its Secret, and the leader releases the worker within a few seconds. If the controller is down at the time, the next leader releases it, and the TTL bounds the leak in any case. The controller never deletes a claim in a pipeline namespace: it stays, in its final phase, until its owner deletes it. The leader deletes only the finished CI claims in its own namespace, 10 minutes after they end.
+
+Removing a namespace from `claims.namespaces` leaves its claims and Secrets in place. Nothing reconciles them any more, and their workers end at their TTL. Delete the claims to remove them.
+
+Claims count in the metrics like any allocation: `buildkit_claims{phase}`, `buildkit_claim_reconciles_total{result}`, `buildkit_pool_waiting` and `buildkit_allocations_total`. See [Observability](../operate/observability.md).
