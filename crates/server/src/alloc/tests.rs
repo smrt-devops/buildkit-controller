@@ -19,6 +19,7 @@ use tokio::sync::{broadcast, watch};
 use super::backend::{Backend, PatchOutcome, Write};
 use super::certs::MaterialSource;
 use super::claims::{self, reason};
+use super::front::MISS_WAIT;
 use super::metrics::AllocMetrics;
 use super::pods::*;
 use super::{AllocError, BindConfig, Binder, Front, Outcome};
@@ -1635,6 +1636,37 @@ async fn a_lookup_by_id_never_reads_the_api_server() {
         e.front.get(&sa("alice"), &id, Duration::ZERO).await,
         Ok(Outcome::Pending(_))
     ));
+}
+
+/// Another caller's live id and an unknown id answer the same 404 after the
+/// same wait, so the response time does not tell them apart either.
+#[tokio::test(start_paused = true)]
+async fn another_callers_id_takes_as_long_as_an_unknown_one() {
+    let e = env();
+    let Outcome::Pending(p) = e
+        .front
+        .allocate(&sa("alice"), &post_req(&KEY))
+        .await
+        .unwrap()
+    else {
+        panic!("bound without a pod")
+    };
+    let unknown = new_alloc_id().unwrap().to_string();
+    for id in [&p.id, &unknown] {
+        let t = tokio::time::Instant::now();
+        let r = e.front.get(&sa("mallory"), id, Duration::ZERO).await;
+        assert_eq!((r, t.elapsed()), (Err(AllocError::NotFound), MISS_WAIT));
+        let t = tokio::time::Instant::now();
+        let r = e.front.release(&sa("mallory"), id).await;
+        assert_eq!((r, t.elapsed()), (Err(AllocError::NotFound), MISS_WAIT));
+    }
+    // The owner is answered at once.
+    let t = tokio::time::Instant::now();
+    e.front
+        .get(&sa("alice"), &p.id, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(t.elapsed(), Duration::ZERO);
 }
 
 /// The front refuses no claim for its owner's count: a CI matrix wider than

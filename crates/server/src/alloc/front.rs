@@ -402,7 +402,8 @@ impl Front {
     /// any caller can name random ids, so a miss must cost no API call. A
     /// claim created on another replica a moment ago may not be in the store
     /// yet, so a miss waits up to [`MISS_WAIT`] for the watch to deliver it.
-    /// `sub` was opened before the store was read.
+    /// Another caller's claim is [`AllocError::Forbidden`], answered after the
+    /// same wait. `sub` was opened before the store was read.
     async fn owned(
         &self,
         who: &Identity,
@@ -412,7 +413,8 @@ impl Front {
         if id.parse::<AllocId>().is_err() {
             return Err(AllocError::NotFound);
         }
-        let c = self.arriving(id, sub).await?;
+        let deadline = Instant::now() + MISS_WAIT;
+        let c = self.arriving(id, deadline, sub).await?;
         let owner = claims::caller(&c, &self.namespace).map(|c| c.owner);
         if owner.as_deref().map(str::as_bytes) != Some(who.owner().as_bytes()) {
             warn!(
@@ -420,6 +422,12 @@ impl Front {
                 result = "forbidden",
                 "allocation refused to another identity"
             );
+            // Answer when a miss would, so the time taken does not tell
+            // another caller that the id is live.
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => {}
+                () = self.stopping.cancelled() => return Err(AllocError::UpstreamError),
+            }
             return Err(AllocError::Forbidden);
         }
         Ok(c)
@@ -429,15 +437,15 @@ impl Front {
         self.claims.get(&ObjectRef::new(id).within(&self.namespace))
     }
 
-    /// The stored claim `id`, waiting up to [`MISS_WAIT`] for it to arrive:
+    /// The stored claim `id`, waiting until `deadline` for it to arrive:
     /// [`AllocError::NotFound`] if it does not. A replica that starts stopping
     /// answers [`AllocError::UpstreamError`] instead, so the client asks another.
     async fn arriving(
         &self,
         id: &str,
+        deadline: Instant,
         sub: &mut ClaimSubscription,
     ) -> Result<Arc<BuildKitClaim>, AllocError> {
-        let deadline = Instant::now() + MISS_WAIT;
         loop {
             if let Some(c) = self.stored(id) {
                 return Ok(c);
