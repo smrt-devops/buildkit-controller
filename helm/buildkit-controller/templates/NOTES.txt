@@ -137,7 +137,7 @@ OIDC issuers configured:
   {{ .url }} (audiences: {{ join ", " .audiences }})
 {{- end }}
 From GitHub Actions, request an ID token for one of those audiences (permissions: id-token: write)
-and pass the API URL and pool name to the BuildKit controller action. The pool's access rules must
+and pass the API URL and pools: <namespace>/<pool> to the BuildKit controller action. The pool's access rules must
 match the repository.
 {{- else }}
 
@@ -164,8 +164,9 @@ Watching pools in: {{ join ", " $watch }}. A pool in any other namespace is igno
 {{- if not .Values.workerNetwork.clusterCIDRs }}
 
 WARNING: workerNetwork.clusterCIDRs is empty, so the controller cannot tell this cluster's
-pod, service and node addresses from outside ones. It refuses every IPv6 and private IPv4
-pool allowCIDRs entry and every allowHosts name that resolves to one, and IPv6 egress stays closed.
+pod, service and node addresses from outside ones. It refuses every IPv6 pool allowCIDRs entry
+and every IPv4 one that overlaps deniedCIDRs, opens an allowHosts address of that kind only
+for a name in workerNetwork.permittedHosts, and keeps IPv6 egress closed.
 List this cluster's pod, service and node ranges:
   helm upgrade {{ .Release.Name }} <chart> -n {{ .Release.Namespace }} --reuse-values \
     --set 'workerNetwork.clusterCIDRs={10.244.0.0/16,10.96.0.0/12}'
@@ -174,14 +175,15 @@ List this cluster's pod, service and node ranges:
 
 cache.store.url is set, so the registry keeps its cache in the object store and has no
 volume. cache.persistence is ignored. Moving an existing release between the volume and a
-store needs the steps in the chart README, "Build cache".
+store needs the steps in
+https://smrt-devops.github.io/buildkit-controller/latest/install/build-cache.html#moving-between-the-volume-and-a-store
 {{- end }}
 {{- if not .Values.pools }}
 
 The chart created no pools. Add them under `pools:` in values, or apply BuildKitPool objects separately.
 {{- end }}
 
-Requirements for the build sandbox (see "Requirements" in the chart README, helm/buildkit-controller/README.md):
+Requirements for the build sandbox (see https://smrt-devops.github.io/buildkit-controller/latest/install/requirements.html):
   - The CNI must enforce NetworkPolicy. On one that ignores it (kindnet, the default
     EKS VPC CNI) builds reach every pod and the cloud metadata endpoint.
   - Each pool namespace must allow privileged pods:
