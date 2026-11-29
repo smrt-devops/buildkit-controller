@@ -2,7 +2,7 @@
 //! connect latency through the real listener and proxy against a TLS stand-in
 //! for buildkitd, versus a direct connection to the same stand-in. All on
 //! 127.0.0.1 in one process, with no kind and no Docker. The method and the
-//! recorded runs are in `docs/performance.md`. Run it with
+//! recorded runs are in `docs/explanation/performance.md`. Run it with
 //! `cargo xtask perf --loopback`.
 //!
 //! The upstream protocol: the client sends 8 bytes, big-endian, naming how

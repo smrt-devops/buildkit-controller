@@ -1,5 +1,15 @@
 # Performance
 
+<!-- BRIEF
+Reader: evaluators and contributors.
+Covers: the method, dated results with the commit they were measured on, and how to rerun them.
+Sources moved below: docs/performance.md (whole page).
+Docs audit rows: docs/performance.md:175-181, :17 and :21, :10, :117, :179, :201.
+Old line numbers refer to commit 7d3a2a5.
+-->
+
+<!-- Moved from docs/performance.md:3-215. -->
+
 This page records how the Rust build measures against its efficiency targets
 and how to repeat the measurement.
 

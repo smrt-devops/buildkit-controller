@@ -175,7 +175,7 @@ bkc.crdCheck; `cargo xtask helm-test` fails until the field has been reviewed.
   {{- end -}}
 {{- end -}}
 {{- if not (and $poolOk $claimOk) -}}
-  {{- fail "the BuildKitPool or BuildKitClaim CRD in this cluster is older than this chart. Helm does not upgrade crds/, so apply them first: kubectl apply --server-side --force-conflicts -f helm/buildkit-controller/crds/ (see docs/operations.md, Upgrades)" -}}
+  {{- fail "the BuildKitPool or BuildKitClaim CRD in this cluster is older than this chart. Helm does not upgrade crds/, so apply them first: kubectl apply --server-side --force-conflicts -f helm/buildkit-controller/crds/ (see docs/install/upgrade.md)" -}}
 {{- end -}}
 {{- end -}}
 

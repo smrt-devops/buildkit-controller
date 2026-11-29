@@ -1,32 +1,19 @@
-# Using buildkit-controller from CI
+# Other CI systems
 
-Clients use the buildx remote driver, and there is no CLI. The GitHub Action and the `buildkit-allocate.sh` script below both call `POST /v1/allocations`, `GET /v1/allocations/{id}` and `DELETE /v1/allocations/{id}`, and the response carries the endpoint, the CA, the allocation certificate and the cache flags.
+<!-- BRIEF
+Reader: CI users on any other system, and authors of a custom client.
+Covers:
+- The curl recipe (docs/ci/buildkit-allocate.sh, fetched by URL from the tag), its variables, tcp:// only for now.
+- The allocation protocol a client follows: POST, 202 and polling with wait, DELETE, the shared retry budget,
+  idempotent repeats keyed by the public key, which errors to retry. Link to reference/http-api.md for fields and codes.
+Sources moved below: docs/ci/README.md:31-65 (How an allocation completes, Retries), :113-145 (Any other CI).
+Docs audit rows: docs/ci/README.md:55, crates/api/src/dto.rs:230, docs/ci/README.md:53, docs/ci/README.md:143,
+docs/ci/README.md:133, docs/ci/README.md:130 (two rows), docs/ci/README.md:3, docs/ci/README.md:40 and :64,
+README.md:99, review-docs "Duplication and structure" (Curl recipe in three places).
+Old line numbers refer to commit 7d3a2a5.
+-->
 
-## GitHub Actions
-
-See `action/`. The job needs `permissions: id-token: write`. Pin the Action to a release tag such as `@v0.5.0`, or to a commit SHA; the `@v0` tag moves to each new 0.x release.
-
-```yaml
-- uses: smrt-devops/buildkit-controller/action@v0.5.0
-  with:
-    url: https://bk.example.com
-    # ca-cert: ${{ vars.BK_CA }}   # see "Trusting the API" below
-    pools: |
-      ci/amd64
-      ci/arm64        # more than one pool needs distinct pool platforms (and edge.allocationDomain with a tcp:// endpoint)
-- run: docker buildx build --platform linux/amd64,linux/arm64 .
-```
-
-The post step removes the builder and releases every allocation, even when the job fails.
-
-### Trusting the API
-
-`ca-cert` is the CA the Action trusts for the API listener. Without it, the Action uses the PEM file named by `NODE_EXTRA_CA_CERTS`, then the one named by `SSL_CERT_FILE`, for the API calls and for the tunnel forwarder; a named file that does not exist fails the step with an error naming the variable. `ca-cert` and `SSL_CERT_FILE` replace the trusted roots, so they must hold every CA the connection needs; `NODE_EXTRA_CA_CERTS` adds to Node's built-in roots, as it does for Node itself, so a publicly trusted gateway still verifies. With none of the three, the system roots. The forwarder runs with a stripped environment and gets the CA only through its own variable. Which certificate the API presents depends on how the chart exposes it:
-
-- Behind a Gateway with `gateway.api.mode: terminate` (the chart's default), the Gateway's own certificate. With a publicly trusted one, leave `ca-cert` out. With a private CA, pass that CA.
-- With `service.type: LoadBalancer` or `gateway.api.mode: passthrough`, the controller's serving certificate. Pass the controller's CA from the `buildkit-controller-ca-bundle` ConfigMap (key `ca.crt`), unless `edge.tls.secretName` holds a publicly trusted certificate.
-
-The build connection needs no input. By default the Action runs a local forwarder that tunnels it through the API route (`/v1/tunnel`), so one hostname and one HTTPS route are enough behind any gateway, including ones that terminate TLS, and each allocation response carries the CA for the build connection. A controller with a `tcp://` `edge.endpoint` makes the Action dial the edge port instead, with no input either. Action versions before the tunnel cannot use a tunnel endpoint: `buildx create` refuses the path. Upgrade the Action before you drop `edge.endpoint` on an install that clients already use.
+<!-- Moved from docs/ci/README.md:31-65. -->
 
 ### How an allocation completes
 
@@ -63,52 +50,8 @@ Releases (`DELETE`; a 404 counts as released) and the pool listing (`GET /v1/poo
 
 A v0.1.0 controller does not derive the id from the key, so a `POST` it received but whose answer was lost makes a second allocation when repeated. The first one ends at its TTL.
 
-### Build cache
 
-The pool's built-in cache registry is on by default (see [Build cache](../architecture.md#build-cache)). The controller returns the cache flags in the allocation response, and the Action turns them into outputs. A build that does not pass them on runs without the cache.
-
-A repository has its own cache, the shared cache. A build that the pool trusts to write it (by default `push`, `schedule` and `workflow_dispatch` events on a protected ref) gets `--cache-to` and `--cache-from` for the shared cache.
-
-Any other build with a `ref` claim, such as a `pull_request` or a push to an unprotected branch, gets a branch cache of its own: one per repository and ref, so every branch and every pull request has a separate one. It gets `--cache-to` and `--cache-from` for the branch cache. When the branch cache lacks a step, the registry reads it from the shared cache, so the first run starts warm and later runs reuse their own layers. It can never write the shared cache, and a trusted build never reads a branch cache. Both kinds of build get the same shape of flags, so the Action logs one line for them: `reads and writes the shared cache if the pool trusts this build, else this branch's own`.
-
-A token without a `ref` claim that the pool does not trust gets `--cache-from` for the shared cache only. The Action then logs `read only for this build`, and the `cache-to` output is empty. A cache outage never fails a build, because the flags carry `ignore-error=true`.
-
-| Input | Meaning |
-|---|---|
-| `cache` | `auto` (default) or `none` |
-| `cache-key` | Cache tag, so one repository can keep several caches, for example `main` and `release`. Defaults to the pool name. |
-| `cache-mode` | `max` or `min`, replaces the mode in `cache-to` |
-| `cache-from` | extra `--cache-from` values, one per line |
-
-| Output | Use |
-|---|---|
-| `cache-to`, `cache-from` | one value per line, for the inputs of the same name of `docker/build-push-action` |
-| `cache-args` | `--cache-from=...` and `--cache-to=...` flags for `docker buildx build` |
-
-With `docker/build-push-action`:
-
-```yaml
-- id: bk
-  uses: smrt-devops/buildkit-controller/action@v0.5.0
-  with:
-    url: https://bk.example.com
-    pools: ci/amd64
-- uses: docker/build-push-action@v6
-  with:
-    builder: ${{ steps.bk.outputs.builder }}
-    cache-from: ${{ steps.bk.outputs.cache-from }}
-    cache-to: ${{ steps.bk.outputs.cache-to }}
-    push: true
-    tags: ghcr.io/org/app:${{ github.sha }}
-```
-
-With `docker buildx build`, leave the output unquoted so that each flag is one word:
-
-```yaml
-- run: docker buildx build ${{ steps.bk.outputs.cache-args }} -t ghcr.io/org/app .
-```
-
-The cache needs no registry login. The workers reach the cache registry with their own certificates, and no credential comes from the job.
+<!-- Moved from docs/ci/README.md:113-145. -->
 
 ## Any other CI
 
@@ -133,7 +76,7 @@ Without `QUEUE_TIMEOUT` it reads the pool default from `GET /v1/pools` first, as
 The script reads `TOKEN` once and unsets it, so the command does not inherit it. The token must still be valid when the script releases the allocation after the command, and a `401` on the release leaves the worker held until its TTL. For a short-lived token, such as a CI OIDC token or `kubectl create token`, keep a fresh token in a file and set `TOKEN_FILE` instead: the script reads it again before every request.
 
 The script prints the cache
-flags to stderr and exports them to the command as `$CACHE_ARGS`. A build gets the flags for its trust level, as the Action does (see [Build cache](#build-cache)):
+flags to stderr and exports them to the command as `$CACHE_ARGS`. A build gets the flags for its trust level, as the Action does (see [Build cache](github-actions.md#build-cache)):
 
 ```sh
 CACHE_KEY=app-main sh docs/ci/buildkit-allocate.sh \

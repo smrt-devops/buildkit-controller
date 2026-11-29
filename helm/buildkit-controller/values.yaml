@@ -67,13 +67,13 @@ edge:
   # connection from trustedCIDRs (the gateway's own source addresses, never the
   # clients') must open with a v2 header, and its source address replaces the
   # gateway's in the per-address caps and the logs. Other sources are served as
-  # themselves. See docs/operations.md (PROXY protocol).
+  # themselves. See docs/install/exposure.md (PROXY protocol).
   proxyProtocol:
     enabled: false
     # Required when enabled: the gateway pods' addresses as /32s (or a subnet or node
     # range only the gateway uses), e.g. [10.244.3.17/32]. Never the whole pod CIDR:
     # any pod in it could send its own header and pick its address, and pods in it
-    # that dial the Service directly are refused. Trust model: docs/operations.md.
+    # that dial the Service directly are refused. Trust model: docs/install/exposure.md.
     trustedCIDRs: []
     headerTimeout: 5s        # longest wait for the header after accept
 
@@ -234,7 +234,7 @@ affinity: {}
 topologySpreadConstraints: []
 priorityClassName: ""
 
-# In-cluster BuildKitClaims, see docs/architecture.md (BuildKitClaim). Every allocation is a
+# In-cluster BuildKitClaims, see docs/ci/in-cluster.md (BuildKitClaim). Every allocation is a
 # claim: the claim CRD is always installed, and the API's claims live in the release namespace.
 # List namespaces here to also serve the claims that pipelines create there. The controller then
 # reads claims in every namespace (with watchNamespaces set, in these only), gets a Role for

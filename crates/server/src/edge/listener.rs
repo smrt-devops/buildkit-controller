@@ -358,7 +358,7 @@ impl<T: Copy> Handshakes<T> {
     }
 }
 
-/// A tunnel the API listener hands to the edge (see docs/architecture.md).
+/// A tunnel the API listener hands to the edge (see docs/explanation/architecture.md).
 pub struct Arrival {
     /// The client address of the API connection that carries the tunnel
     /// (the PROXY source behind a trusted gateway).

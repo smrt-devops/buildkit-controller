@@ -17,7 +17,7 @@ Do not open a public issue. Email security@smrt-devops.net with the affected ver
 - The build cache is reachable only by worker pods, and mTLS is the boundary (a NetworkPolicy adds a layer). Each worker has a clientAuth-only registry leaf from the client CA, separate from its serverAuth serving certificate, and no certificate a worker holds opens a buildkitd. The cache registry reads the calling pod's live allocation and allows a pull from that caller's own cache scope and a push only when the pool trusts the caller. A build cannot read or write another scope's cache, and a build from `pull_request`, `pull_request_target`, `workflow_run`, `issue_comment`, `pull_request_review`, `pull_request_review_comment`, `deployment` or `deployment_status`, or a GitLab merge request or child pipeline, can read its repository's cache but never writes it, whatever the pool's `writers` say.
 - Tokens, private keys, certificate PEMs and Secret data are never logged.
 
-The two CAs and the per-pod worker identity are described in [docs/architecture.md](docs/architecture.md#two-cas).
+The two CAs and the per-pod worker identity are described in [the security model](docs/explanation/security-model.md#two-cas).
 
 ## What you are responsible for
 
@@ -25,7 +25,7 @@ The two CAs and the per-pod worker identity are described in [docs/architecture.
 - Pool access rules. A claim pattern such as `repository_owner: *` lets every GitHub organization use your pool. Match a specific organization or repository.
 - Who may write the cache. By default pushes, schedules and manual runs on a protected ref, ServiceAccounts and claims write, and pull requests only read. Anyone who may patch pods in a pool namespace can write any cache of that pool. A pool's `spec.workers.cache.writers` changes that, and `spec.workers.cache.scope: pool` makes all its callers share one cache. Widen either only for callers you trust equally, because a trusted build can plant what an untrusted build of the same cache then reads.
 - Pool `spec.network.egress.allowCIDRs` re-opens network ranges for workers. Open only what builds need.
-- Untrusted builds, such as fork pull requests. Workers run with seccomp and AppArmor Unconfined and no process sandbox, so each `RUN` step has a larger kernel attack surface on a shared node. Use a dedicated tainted node pool or a `runtimeClassName` in the pool template, as described in [Running untrusted builds](docs/operations.md#running-untrusted-builds).
-- Who may create or edit a `BuildKitPool`. A pool author is as trusted as anyone who can create pods in its namespace, see [Who may write a pool](docs/operations.md#who-may-write-a-pool).
+- Untrusted builds, such as fork pull requests. Workers run with seccomp and AppArmor Unconfined and no process sandbox, so each `RUN` step has a larger kernel attack surface on a shared node. Use a dedicated tainted node pool or a `runtimeClassName` in the pool template, as described in [Running untrusted builds](docs/install/worker-security.md#running-untrusted-builds).
+- Who may create or edit a `BuildKitPool`. A pool author is as trusted as anyone who can create pods in its namespace, see [Who may write a pool](docs/install/authentication.md#who-may-write-a-pool).
 - The ops port (8080: metrics and health) has no authentication. Restrict it with a NetworkPolicy.
-- Rotate the CA before it expires, see [docs/operations.md](docs/operations.md).
+- Rotate the CA before it expires, see [CA rotation](docs/operate/lifecycle.md#ca-rotation).

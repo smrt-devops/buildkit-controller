@@ -56,7 +56,7 @@ const CRD_PATH: &str = "helm/buildkit-controller/crds/buildkitpools.yaml";
 /// applies them by hand first.
 const CLAIM_CRD_PATH: &str = "helm/buildkit-controller/crds/buildkitclaims.yaml";
 /// Repository-relative path of the generated metrics reference.
-const METRICS_DOC_PATH: &str = "docs/metrics.md";
+const METRICS_DOC_PATH: &str = "docs/reference/metrics.md";
 
 /// Repository automation tasks.
 #[derive(Debug, Parser)]
@@ -154,7 +154,7 @@ enum Task {
         #[arg(long, default_value_t = 0)]
         jobs: usize,
     },
-    /// Measure the plan's efficiency targets on a throwaway kind cluster: allocation latency, edge connect overhead, edge throughput, idle RSS and idle API requests. Method in docs/performance.md.
+    /// Measure the plan's efficiency targets on a throwaway kind cluster: allocation latency, edge connect overhead, edge throughput, idle RSS and idle API requests. Method in docs/explanation/performance.md.
     Perf {
         /// Run the in-process loopback benchmark (no kind, no Docker) instead of the kind rig.
         #[arg(long)]
