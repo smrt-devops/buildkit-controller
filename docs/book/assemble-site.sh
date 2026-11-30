@@ -2,6 +2,7 @@
 # Assemble the versioned documentation site for GitHub Pages.
 #
 # Usage: assemble-site.sh <main-html-dir> <site-dir>
+#        assemble-site.sh --self-test
 #
 # <main-html-dir> is `cargo xtask docs` output built from main. The script
 # downloads the docs asset (buildkit-controller-docs-<tag>.tar.gz) of every
@@ -16,9 +17,47 @@
 #   404.html       the 404 page of latest/ (or main/)
 #   the URLs of the site before it had versions, redirecting into latest/
 #
+# The picker lists main, then releases newest first by semver. A release
+# candidate is left out once its final release exists.
+#
 # Releases without a docs asset are skipped. Releases from before the asset
 # existed get one from backfill.sh.
 set -euo pipefail
+
+# version_order: tags on stdin (one per line), the tags to list on stdout, newest
+# first by semver. A final release sorts above its own release candidates, and a
+# candidate whose final release is in the input is dropped. Tags that are not
+# vMAJOR.MINOR.PATCH[-pre] are dropped.
+version_order() {
+  local tags tag core pre a b c final
+  tags=$(cat)
+  while read -r tag; do
+    [[ $tag =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]] || continue
+    a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]} c=${BASH_REMATCH[3]} pre=${BASH_REMATCH[4]#-}
+    if [ -n "$pre" ] && grep -qxF "v$a.$b.$c" <<<"$tags"; then continue; fi
+    final=0
+    [ -z "$pre" ] && final=1
+    printf '%09d.%09d.%09d %d %s %s\n' "$((10#$a))" "$((10#$b))" "$((10#$c))" "$final" "${pre:-~}" "$tag"
+  done <<<"$tags" | sort -k1,1r -k2,2r -k3,3Vr | awk '{print $4}'
+}
+
+# self_test: run with --self-test.
+self_test() {
+  local got want
+  check() {
+    got=$(printf '%s\n' "${@:2}" | version_order | paste -sd' ' -)
+    want=$1
+    if [ "$got" = "$want" ]; then echo "ok: ${*:2} -> $got"; else echo "FAIL: got '$got', want '$want'" >&2; exit 1; fi
+  }
+  check "v0.6.0 v0.5.0" v0.6.0-rc1 v0.6.0 v0.5.0
+  check "v0.7.0-rc2 v0.7.0-rc1 v0.6.0 v0.5.0" v0.5.0 v0.7.0-rc1 v0.6.0 v0.7.0-rc2 v0.6.0-rc1
+  check "v0.10.0 v0.9.0" v0.9.0 v0.10.0
+  check "v1.0.0 v0.9.0" v0.9.0 junk v1.0.0
+}
+if [ "${1:-}" = --self-test ]; then
+  self_test
+  exit 0
+fi
 
 main=${1:?usage: assemble-site.sh <main-html-dir> <site-dir>}
 site=${2:?usage: assemble-site.sh <main-html-dir> <site-dir>}
@@ -32,11 +71,13 @@ trap 'rm -rf "$dl"' EXIT
 
 latest=""
 versions=(main)
-# Newest version first; drafts are not listed.
+# Drafts are not listed. version_order sorts and drops candidates that have a final release.
 releases=$(gh release list --limit 1000 --exclude-drafts --json tagName,isPrerelease \
-  --jq '.[] | "\(.tagName) \(.isPrerelease)"' | sort -k1,1 -V -r)
-while read -r tag pre; do
+  --jq '.[] | "\(.tagName) \(.isPrerelease)"')
+while read -r tag; do
   [ -n "$tag" ] || continue
+  pre=false
+  grep -qxF "$tag true" <<<"$releases" && pre=true
   asset="buildkit-controller-docs-$tag.tar.gz"
   if ! gh release view "$tag" --json assets --jq '.assets[].name' | grep -qxF "$asset"; then
     echo "skip $tag: no $asset"
@@ -51,7 +92,7 @@ while read -r tag pre; do
     latest=$tag
   fi
   echo "added $tag"
-done <<<"$releases"
+done < <(version_order <<<"$(awk '{print $1}' <<<"$releases")")
 
 # The root and the old URLs lead to latest/, or to main/ before the first release with docs.
 home=main

@@ -11,3 +11,5 @@ CI stays small so it fits on free GitHub runners. The full kind sweep, the soak 
 Rust, E2E and Action cancel their older in-progress run when a newer push or pull request update lands on the same ref. The release gate counts only successful runs on the tag commit, so a commit whose runs were cancelled must be rerun before it is tagged.
 
 No workflow needs a repository secret beyond the built-in `GITHUB_TOKEN`. Every third-party action is pinned to a full commit SHA with its version in a comment, and Renovate keeps the pins current (see [RENOVATE.md](../RENOVATE.md)).
+
+The release gate runs inside `release.yml`, the workflow it protects. A `v*` tag on a branch commit whose `release.yml` has no gate would get the same signing identity. The control that prevents this is the repository's tag ruleset, which restricts creating `v*` tags to administrators. Verifiers also check the signature against a tag push and check that the source commit is on `main`; see [Security](../../SECURITY.md#what-protects-releases).
