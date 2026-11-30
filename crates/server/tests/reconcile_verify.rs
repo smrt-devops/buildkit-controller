@@ -854,7 +854,18 @@ buildctl --addr unix:///run/user/1000/buildkit/buildkitd.sock build --frontend d
         BTreeSet::from(["c-0".to_owned()]),
         "one claim, one worker"
     );
+    // Deleted only once settled, so no status patch of c races the delete.
     h.no_demand("c").await;
+    until("c-0 retired and gone", 120, || async {
+        h.list("c").await.is_empty()
+    })
+    .await;
+    until_status(&h, "c", 60, |s| {
+        [s.warm, s.starting, s.allocated, s.waiting]
+            .iter()
+            .all(|n| n.unwrap_or(0) == 0)
+    })
+    .await;
     h.pools.delete("c", &DeleteParams::default()).await.unwrap();
     summary.push(format!(
         "S2b PASS: one claim on a min-0 pool (max 2): c-0 bound in {}s, no other pod created in the 10s after",
