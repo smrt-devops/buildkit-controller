@@ -31,7 +31,7 @@ permissions:
 jobs:
   build:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # A newer push or pull request update cancels an older build. The deploy has its own group.
     concurrency:
       group: docs-build-${{ github.event_name }}-${{ github.ref }}
@@ -57,7 +57,7 @@ jobs:
   # One-off, by hand: give an old release the docs asset newer releases get from release.yml.
   backfill:
     if: github.event_name == 'workflow_dispatch' && inputs.backfill != ''
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write # upload the asset to the release
     steps:
@@ -83,7 +83,7 @@ jobs:
     if: >-
       always() && github.event_name != 'pull_request' && needs.build.result == 'success' &&
       (needs.backfill.result == 'success' || needs.backfill.result == 'skipped')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     # Deploys queue instead of cancelling each other, so a deploy is never cut midway.
     concurrency:
       group: pages
