@@ -8,9 +8,9 @@ This page is the reference install. Check the [requirements](requirements.md) fi
 
 Each release publishes the chart in three forms. They hold the same chart.
 
-- **The OCI chart (recommended).** `oci://ghcr.io/smrt-devops/charts/buildkit-controller`, with `--version 0.7.0`. It needs no checkout.
-- **The release asset.** `https://github.com/smrt-devops/buildkit-controller/releases/download/v0.7.0/buildkit-controller-0.7.0.tgz`.
-- **A checkout of the release tag.** `git checkout v0.7.0`, then install `helm/buildkit-controller`. A checkout installs the image of its `Chart.yaml` `appVersion`, so check out a tag, not a branch.
+- **The OCI chart (recommended).** `oci://ghcr.io/smrt-devops/charts/buildkit-controller`, with `--version 0.7.1`. It needs no checkout.
+- **The release asset.** `https://github.com/smrt-devops/buildkit-controller/releases/download/v0.7.1/buildkit-controller-0.7.1.tgz`.
+- **A checkout of the release tag.** `git checkout v0.7.1`, then install `helm/buildkit-controller`. A checkout installs the image of its `Chart.yaml` `appVersion`, so check out a tag, not a branch.
 
 The commands on this page use the OCI chart. To use another form, replace the chart reference and drop `--version`.
 
@@ -21,32 +21,32 @@ The release workflow signs the image and the OCI chart with cosign (keyless, thr
 ```sh
 IMAGE=ghcr.io/smrt-devops/buildkit-controller DIGEST=sha256:<image digest from the release notes>
 cosign verify "$IMAGE@$DIGEST" \
-  --certificate-identity https://github.com/smrt-devops/buildkit-controller/.github/workflows/release.yml@refs/tags/v0.7.0 \
+  --certificate-identity https://github.com/smrt-devops/buildkit-controller/.github/workflows/release.yml@refs/tags/v0.7.1 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-github-workflow-trigger push \
-  --certificate-github-workflow-ref refs/tags/v0.7.0
+  --certificate-github-workflow-ref refs/tags/v0.7.1
 gh attestation verify "oci://$IMAGE@$DIGEST" -R smrt-devops/buildkit-controller \
-  --signer-workflow smrt-devops/buildkit-controller/.github/workflows/release.yml --source-ref refs/tags/v0.7.0
+  --signer-workflow smrt-devops/buildkit-controller/.github/workflows/release.yml --source-ref refs/tags/v0.7.1
 
 CHART=ghcr.io/smrt-devops/charts/buildkit-controller CHART_DIGEST=sha256:<chart digest from the release notes>
 cosign verify "$CHART@$CHART_DIGEST" \
-  --certificate-identity https://github.com/smrt-devops/buildkit-controller/.github/workflows/release.yml@refs/tags/v0.7.0 \
+  --certificate-identity https://github.com/smrt-devops/buildkit-controller/.github/workflows/release.yml@refs/tags/v0.7.1 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-github-workflow-trigger push \
-  --certificate-github-workflow-ref refs/tags/v0.7.0
+  --certificate-github-workflow-ref refs/tags/v0.7.1
 gh attestation verify "oci://$CHART@$CHART_DIGEST" -R smrt-devops/buildkit-controller \
-  --signer-workflow smrt-devops/buildkit-controller/.github/workflows/release.yml --source-ref refs/tags/v0.7.0
+  --signer-workflow smrt-devops/buildkit-controller/.github/workflows/release.yml --source-ref refs/tags/v0.7.1
 
-curl -sSfLO https://github.com/smrt-devops/buildkit-controller/releases/download/v0.7.0/buildkit-controller-0.7.0.tgz
-gh attestation verify buildkit-controller-0.7.0.tgz -R smrt-devops/buildkit-controller \
-  --signer-workflow smrt-devops/buildkit-controller/.github/workflows/release.yml --source-ref refs/tags/v0.7.0
+curl -sSfLO https://github.com/smrt-devops/buildkit-controller/releases/download/v0.7.1/buildkit-controller-0.7.1.tgz
+gh attestation verify buildkit-controller-0.7.1.tgz -R smrt-devops/buildkit-controller \
+  --signer-workflow smrt-devops/buildkit-controller/.github/workflows/release.yml --source-ref refs/tags/v0.7.1
 ```
 
 The extra flags bind the signature to a push of a `v*` tag to this workflow. Also check that the source commit is on `main`, for example `git merge-base --is-ancestor <commit> origin/main` with the commit from `gh attestation verify --format json`. The release gate runs inside the workflow it protects, so this check is yours to make. [Security](../../SECURITY.md#what-protects-releases) says what else protects a release.
 
 The SBOM attestations sit on the per-platform image digests, not on the index digest, so `cosign verify-attestation --type spdxjson` takes the digest of the platform you run.
 
-To run exactly the image you verified, pin its digest with `--set image.tag=0.7.0@sha256:<digest>`.
+To run exactly the image you verified, pin its digest with `--set image.tag=0.7.1@sha256:<digest>`.
 
 ## Prepare the pool namespaces
 
@@ -82,7 +82,7 @@ workerNetwork:
 Then install:
 
 ```sh
-helm install bk oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.7.0 \
+helm install bk oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.7.1 \
   -n buildkit-system --create-namespace -f values.yaml
 ```
 

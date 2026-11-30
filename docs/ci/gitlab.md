@@ -43,7 +43,7 @@ build:
     - apk add --no-cache curl jq openssl
     - >-
       curl -fsSLo buildkit-allocate.sh
-      https://raw.githubusercontent.com/smrt-devops/buildkit-controller/v0.7.0/docs/ci/buildkit-allocate.sh
+      https://raw.githubusercontent.com/smrt-devops/buildkit-controller/v0.7.1/docs/ci/buildkit-allocate.sh
   script:
     - >-
       TOKEN="$BK_TOKEN" sh buildkit-allocate.sh

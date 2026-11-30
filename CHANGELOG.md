@@ -4,6 +4,10 @@ All notable changes are listed here, newest first.
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.7.1
+
 ### Fixed
 
 - Controller JSON logs carry plain values. Lists such as a pass's `actions` are comma-joined strings, names and outcomes no longer show Rust Debug syntax such as `Some("x")`, and the pass line reports `requeue_ms` as a number in place of `requeue_s`, left out for deadlines more than 30 days away.

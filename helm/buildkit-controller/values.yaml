@@ -4,7 +4,7 @@
 # The controller image. The cache registry runs the same image.
 image:
   repository: ghcr.io/smrt-devops/buildkit-controller   # set a mirror here for an air-gapped install
-  tag: ""            # defaults to .Chart.AppVersion; "0.7.0@sha256:<digest>" pins the digest
+  tag: ""            # defaults to .Chart.AppVersion; "0.7.1@sha256:<digest>" pins the digest
   pullPolicy: IfNotPresent   # for the controller and registry pods
 imagePullSecrets: []   # pull Secrets for the controller and registry pods; worker pods take theirs from the pool template
 nameOverride: ""       # replaces "buildkit-controller" in object names; the release name is never part of them

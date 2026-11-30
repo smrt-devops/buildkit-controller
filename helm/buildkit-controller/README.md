@@ -16,7 +16,7 @@ kubectl label namespace ci pod-security.kubernetes.io/enforce=privileged
 Then install, with the pool namespaces in `watchNamespaces`:
 
 ```sh
-helm install bk oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.7.0 \
+helm install bk oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.7.1 \
   -n buildkit-system --create-namespace \
   --set edge.serverName=bk.example.com \
   --set 'watchNamespaces={ci}' \
@@ -38,7 +38,7 @@ The default, `[]`, serves every namespace through a ClusterRole. It can create, 
 Helm never upgrades `crds/`. Apply the new CRDs before each `helm upgrade`:
 
 ```sh
-helm show crds oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.7.0 \
+helm show crds oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.7.1 \
   | kubectl apply --server-side --force-conflicts -f -
 ```
 
