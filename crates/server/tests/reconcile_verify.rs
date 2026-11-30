@@ -403,7 +403,10 @@ fn pool_json(name: &str, image: &str, min: i32, max: i32, internet: &str) -> Bui
         "metadata": {"name": name, "namespace": NS},
         "spec": {
             "template": {"spec": {"containers": [
-                {"name": "buildkitd", "image": image, "imagePullPolicy": "IfNotPresent"}]}},
+                {"name": "buildkitd", "image": image, "imagePullPolicy": "IfNotPresent",
+                 "resources": {
+                    "requests": {"cpu": "100m", "memory": "256Mi", "ephemeral-storage": "256Mi"},
+                    "limits": {"memory": "3Gi", "ephemeral-storage": "10Gi"}}}]}},
             "scaling": {"min": min, "max": max, "idleTimeout": "1m"},
             "network": {"egress": {"internet": internet}},
             "access": {"rules": [{"serviceAccount": {"name": "builder"}}]}
