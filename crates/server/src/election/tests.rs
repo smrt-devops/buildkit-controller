@@ -303,6 +303,28 @@ async fn release_on_shutdown_clears_the_holder() {
     assert!(leads(&b), "released lease is taken immediately");
 }
 
+/// A clean release waits out the call bound, `min(requestTimeout,
+/// fenceMargin)`, after leader work stopped: a write the old leader already
+/// sent (SSA with force has no precondition) cannot commit after the next
+/// leader's first writes.
+#[tokio::test(start_paused = true)]
+async fn release_waits_out_the_call_bound_after_leader_work_stops() {
+    let f = released();
+    let a = start("a", &f);
+    secs(3).await;
+    assert!(leads(&a));
+    let t = timing();
+    let bound = t.request_timeout.min(t.fence_margin);
+    let stopped = tokio::time::Instant::now();
+    a.stop.cancel();
+    tokio::time::sleep(bound.saturating_sub(Duration::from_millis(1))).await;
+    assert!(!a.rx.borrow().is_leader(), "leadership ends at once");
+    assert_eq!(f.holder().as_deref(), Some("a"), "not released yet");
+    a.task.await.unwrap();
+    assert_eq!(f.holder(), None);
+    assert!(stopped.elapsed() >= bound, "{:?}", stopped.elapsed());
+}
+
 #[tokio::test(start_paused = true)]
 async fn expiry_uses_observed_at_not_the_holders_renew_time() {
     let f = Fake::default();

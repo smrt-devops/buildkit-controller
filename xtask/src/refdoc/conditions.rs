@@ -118,7 +118,7 @@ const CLAIM_REASONS: &[(&str, &str)] = &[
     ),
     (
         claims::reason::POOL_NOT_FOUND,
-        "The pool is missing or its access rules do not admit the caller.",
+        "The pool is missing, was created again since the claim, or its access rules do not admit the caller.",
     ),
     (
         claims::reason::POOL_NOT_READY,
@@ -131,7 +131,7 @@ const CLAIM_REASONS: &[(&str, &str)] = &[
     ),
     (
         claims::reason::SECRET_CONFLICT,
-        "The Secret name is taken by an object the claim does not control.",
+        "The Secret name is taken by one the claim did not create.",
     ),
     (
         claims::reason::SECRET_REJECTED,
@@ -283,6 +283,11 @@ const ANNOTATIONS: &[(&str, &str, &str)] = &[
         claims::ANN_SEEN_AT,
         "claims",
         "When the API last answered the claim's caller.",
+    ),
+    (
+        claims::ANN_POOL_UID,
+        "claims",
+        "The uid of the pool the API checked the caller against. A claim whose pool now has another uid (deleted and created again) fails with `PoolNotFound`.",
     ),
     (
         claims::ANN_DELIVERED,

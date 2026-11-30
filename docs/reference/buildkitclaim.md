@@ -56,4 +56,5 @@
 | `status.phase` | string |  | Claim lifecycle phase. `Expired`, `Lost` and `Failed` are terminal. | one of `Pending`, `Bound`, `Expired`, `Lost`, `Failed` |
 | `status.pod` | string |  | The worker pod the claim is bound to. |  |
 | `status.secretName` | string |  | Secret in the claim's namespace holding `tls.crt`, `tls.key`, `ca.crt` and `endpoint`. Unset for a claim with `spec.publicKey`. |  |
+| `status.secretUid` | string |  | The uid of that Secret: the controller created it, and it is the only Secret the controller deletes for the claim. |  |
 | `status.serverName` | string |  | TLS server name of the edge. |  |

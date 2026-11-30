@@ -4,7 +4,26 @@ All notable changes are listed here, newest first.
 
 ## Unreleased
 
-Nothing yet.
+### Security
+
+- The controller no longer has `get` on Secrets in `claims.namespaces`. The Role there grants `create` and `delete` only. Each claim records the uid of the Secret the controller created for it in the new `status.secretUid`, and the controller deletes only that Secret, by uid. A Secret of the claim's name that it did not create is never deleted: the claim waits `SecretConflict` for up to 30 s, then fails. A tenant can write annotations on its claim, so none is trusted for a delete. The CRD gains a status field, so apply the CRDs on upgrade as usual. With an older CRD the controller deletes no claim Secrets, and they go with their claims. A claim bound by 0.6.0 has no recorded uid and is treated the same way.
+- A claim queued for a pool that is deleted and created again under the same name no longer binds to the new pool. The API records the pool's uid on each claim (annotation `buildkit.smrt-devops.net/pool-uid`), and a claim whose pool now has another uid fails with `PoolNotFound`. Whoever can write a claim can forge the annotation, which only fails that claim.
+- The workers of one pool may hold at most half of the registry's upload slots (512) and half of its upload bytes, so one pool can no longer starve the others. The per-owner caps are unchanged.
+- An upload that has received bytes and then sees no request for 2 minutes is deleted, and its space is given back, instead of being held for up to an hour. A request that finds the upload space full first deletes such idle uploads and tries once more.
+- A manifest `PUT` that copies manifests from the shared cache into a branch writes their records a bounded number at a time (32), not all at once, so an image index with many children cannot start an unbounded number of store writes.
+
+### Changed
+
+- When the whole cache store is over `cache.maxSize`, garbage collection evicts branch caches first, oldest first, and evicts shared caches only once no branch cache is left in the room. One pool's branch builds can no longer evict another pool's shared caches. The pool's own `cache.maxSize` bound is unchanged. A manifest record of a branch cache has a new `branch` line, so an older binary drops branch caches it reads. Branch manifests written before the upgrade rank as shared until they are pushed again.
+- The release verification commands (`cosign verify-attestation`, `gh attestation verify`) bind the signature to a push of a tag by `release.yml` (`--certificate-github-workflow-trigger push`, `--certificate-github-workflow-ref refs/tags/<tag>`, `--signer-workflow` and `--source-ref`). `SECURITY.md` and the install guide state that the tag ruleset protects releases and that a release tag must be an ancestor of `main`.
+
+### Fixed
+
+- A cold start of a `min: 0` pool no longer starts a second worker for one claim. A claim that a live allocated pod already names no longer counts as waiting.
+- A stopping leader waits `min(kube.requestTimeout, leaderElection.fenceMargin)` before it releases the Lease, so a write it had already sent cannot land after the next leader starts. The wait counts inside `shutdown.delay`.
+- A branch image index over manifests of the shared cache now copies those manifests into the branch, so the branch's tree stays complete after the shared cache evicts them.
+- The Action no longer retries a TLS certificate verification error. It fails at once and says to set `ca-cert` or `NODE_EXTRA_CA_CERTS`.
+- The documentation's version picker orders releases by semver and leaves out a release candidate once its final release exists.
 
 ## 0.6.0
 

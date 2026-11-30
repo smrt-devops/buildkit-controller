@@ -603,6 +603,27 @@ fn run(env: &Cluster, work: &Path) -> Result<()> {
         NS,
         "--timeout=300s",
     ])?;
+    // The old replica drains for seconds after the rollout, longer on a loaded
+    // cluster, and `kubectl logs deploy/...` reads the pod Ready the longest:
+    // the old one. Wait until it is gone, so the logs and the route are the
+    // new replica's.
+    until(
+        "one controller replica after the upgrade",
+        Duration::from_mins(2),
+        || {
+            let pods = env.kubectl(&[
+                "get",
+                "pods",
+                "-n",
+                NS,
+                "-l",
+                "app.kubernetes.io/name=buildkit-controller",
+                "-o",
+                "name",
+            ])?;
+            Ok((pods.lines().count() == 1).then_some(()))
+        },
+    )?;
     until(
         "passthrough route serves the new replica",
         Duration::from_mins(2),
@@ -613,6 +634,9 @@ fn run(env: &Cluster, work: &Path) -> Result<()> {
     // p1 holds one connection that sends no request. At the cap, a new
     // connection from the same address evicts it rather than being refused,
     // so the cap shows up as that eviction, logged with p1's PROXY address.
+    // The hold outlasts the accept wait and both probes below, each a
+    // `kubectl exec` that takes seconds on a loaded cluster; dropping `held`
+    // ends it.
     let accepted_from_p1 = || -> Result<usize> {
         Ok(rig
             .events()?
@@ -621,23 +645,23 @@ fn run(env: &Cluster, work: &Path) -> Result<()> {
             .count())
     };
     let before = accepted_from_p1()?;
-    let mut held = Spawned::spawn(
+    let held = Spawned::spawn(
         env.kubectl_cmd()
             .args(["exec", "-n", CLIENT_NS, "p1", "--", "sh", "-c"])
-            .arg(rig.passthrough("sleep 7"))
+            .arg(rig.passthrough("sleep 90"))
             .stdout(Stdio::null())
             .stderr(Stdio::null()),
     )
     .context("holding p1's connection")?;
     crate::proc::poll(
         "the controller to accept p1's held connection",
-        Duration::from_secs(5),
+        Duration::from_secs(30),
         Duration::from_millis(200),
         || Ok((accepted_from_p1()? > before).then_some(())),
     )?;
     let (p1_second, p1_out) = rig.sh("p1", &rig.passthrough("true"))?;
     let (p2_first, p2_out) = rig.sh("p2", &rig.passthrough("true"))?;
-    let _ = held.wait();
+    drop(held);
     ensure!(
         p1_second,
         "p1's second connection did not evict its idle first one: {p1_out}"

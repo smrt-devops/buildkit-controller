@@ -322,7 +322,8 @@ fn pool_json(ns: &str, image: &str, max: i32) -> Value {
         "spec": {
             "template": {"spec": {"containers": [{"name": "buildkitd", "image": image,
                 "imagePullPolicy": "IfNotPresent",
-                "resources": {"limits": {"memory": "1Gi", "ephemeral-storage": "1Gi"}}}]}},
+                "resources": {"requests": {"memory": "64Mi", "ephemeral-storage": "64Mi"},
+                    "limits": {"memory": "1Gi", "ephemeral-storage": "1Gi"}}}]}},
             "scaling": {"min": 0, "max": max},
             "access": {"rules": [{"serviceAccount": {}}]},
             "allocation": {"maxQueueTimeout": "5m"}

@@ -7,7 +7,7 @@ This page covers the day-two work on a running install: rollouts and node drains
 A replica that gets `SIGTERM`, from a rollout, an HPA scale-in, a node drain or a pod delete, does not cut a running build. It stops in this order:
 
 1. `/readyz` fails, so the replica leaves the Service endpoints.
-2. If it leads, it stops the reconciler and releases the Lease at once. Another replica leads within a few seconds, however long the drain takes.
+2. If it leads, it stops the reconciler, waits `kube.requestTimeout` (5 s) so that no write it already sent can land after the next leader's, and releases the Lease. Another replica leads within a few seconds, however long the drain takes.
 3. `shutdown.delay` (5 s) after the signal, the API stops accepting connections. Requests in flight finish. A queued allocation is a claim in the Kubernetes API, not state in the replica, so it stays queued. A long poll on this replica returns `202` at once, and the client's next poll reaches another replica and keeps its place.
 4. The edge stops accepting connections and keeps the open ones until each ends on its own: the build finishes and the client releases the allocation, the allocation expires, the worker pod goes away, or the client certificate's `notAfter` passes. Then the process exits.
 
@@ -42,7 +42,7 @@ One replica leads at a time. It runs the reconciler and binds claims to workers.
 kubectl -n buildkit-system get lease buildkit-controller-leader -o jsonpath='{.spec.holderIdentity}{"\n"}'
 ```
 
-A stopping leader releases the Lease at once. A leader that dies without releasing it is replaced once the Lease runs out, after `leaderElection.leaseDuration` (15 s). A fresh install, or a cluster whose Lease was deleted, also gets its first leader only after 15 s, so a replica that never saw the holder cannot overlap a live leader. While no replica leads, the API still answers and running builds continue, but no claim binds, no pool scales and no worker is released. `buildkit_leader` summed over replicas shows it, and the `BuildKitNoLeader` alert fires after 2 minutes (see [Observability](observability.md#alert-rules)).
+A stopping leader releases the Lease once its last API call has timed out, after `kube.requestTimeout` (5 s). A leader that dies without releasing it is replaced once the Lease runs out, after `leaderElection.leaseDuration` (15 s). A fresh install, or a cluster whose Lease was deleted, also gets its first leader only after 15 s, so a replica that never saw the holder cannot overlap a live leader. While no replica leads, the API still answers and running builds continue, but no claim binds, no pool scales and no worker is released. `buildkit_leader` summed over replicas shows it, and the `BuildKitNoLeader` alert fires after 2 minutes (see [Observability](observability.md#alert-rules)).
 
 ## CA rotation
 

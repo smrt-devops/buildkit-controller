@@ -325,6 +325,23 @@ function retryAfterMs(headers, now = Date.now()) {
   return Math.min(MAX_WAIT_MS, Math.max(MIN_WAIT_MS, ms));
 }
 
+/** Node TLS error codes that retrying cannot fix: the certificate or its name will not change between attempts. */
+const CERT_ERROR_CODES = new Set([
+  'UNABLE_TO_GET_ISSUER_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'SELF_SIGNED_CERT_IN_CHAIN', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID',
+  'CERT_REVOKED', 'CERT_UNTRUSTED', 'CERT_REJECTED', 'CERT_CHAIN_TOO_LONG', 'CERT_SIGNATURE_FAILURE',
+  'INVALID_CA', 'INVALID_PURPOSE', 'PATH_LENGTH_EXCEEDED', 'HOSTNAME_MISMATCH',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+]);
+
+/** The error to throw for a permanent certificate verification failure `e`, or undefined for any other error. */
+function certError(e) {
+  if (!e || !CERT_ERROR_CODES.has(e.code)) return undefined;
+  const err = new Error(`TLS certificate verification failed (${e.code}): ${e.message}. Set the \`ca-cert\` input to the CA that signed the API certificate, or point NODE_EXTRA_CA_CERTS at it.`);
+  err.code = e.code;
+  return err;
+}
+
 /**
  * `request` with retries. Every request the clients make is safe to repeat: GET and DELETE are
  * idempotent, and a POST /v1/allocations repeated with the same publicKey finds the allocation the
@@ -358,6 +375,8 @@ async function requestWithRetry(url, opts, { what, getToken, budgetMs, final = (
       why = `HTTP ${res.status}`;
       if (now() - start + wait > budgetMs) return res;
     } catch (e) {
+      const ce = certError(e);
+      if (ce) throw ce;
       wait = next();
       why = e.code || e.message;
       if (now() - start + wait > budgetMs) throw e;
@@ -404,6 +423,8 @@ async function pollAllocation(api, id, { ca, getToken, budgetMs, log = () => {},
       wait = retryAfterMs(res.headers, now()) ?? 2000;
       log(`poll ${id}: HTTP ${res.status}, polling again in ${Math.round(wait / 1000)}s`);
     } catch (e) {
+      const ce = certError(e);
+      if (ce) throw ce;
       wait = 2000;
       log(`poll ${id}: ${e.message}, polling again in 2s`);
     }
@@ -645,5 +666,5 @@ module.exports = {
   parseList, parsePool, REQUEST_TIMEOUT_MS, postTimeoutMs, isCurrentServer, cachedToken, jwtExpiryMs, FAST_POLL_MS, pollAllocation, allocate, errorCode, parseDuration, generateKey, allocationBody,
   validatePools, buildxCommands, parseCacheInputs, cacheFlags, cacheAccess, cacheNote, checkAllocationId, createBuilder, writeMaterial, request, apiError,
   resolveCa, caOption, writeCaFile, readCaFile, isTunnelEndpoint, tunnelUrl, startForwarder, stopForwarder, useTunnels,
-  effectiveQueueTimeout, retryBudgetMs, SHORT_BUDGET_MS, releaseAllocation, queueTimeoutFor, retryAfterMs, requestWithRetry, fetchOidcToken,
+  effectiveQueueTimeout, retryBudgetMs, SHORT_BUDGET_MS, releaseAllocation, queueTimeoutFor, retryAfterMs, requestWithRetry, certError, fetchOidcToken,
 };
