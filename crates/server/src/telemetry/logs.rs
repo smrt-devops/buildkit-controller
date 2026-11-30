@@ -44,6 +44,16 @@ pub struct JsonWithReplica {
     replica: String,
 }
 
+impl JsonWithReplica {
+    /// A formatter that stamps `replica` on every line.
+    #[must_use]
+    pub fn new(replica: &str) -> Self {
+        Self {
+            replica: replica.to_owned(),
+        }
+    }
+}
+
 impl<S, N> FormatEvent<S, N> for JsonWithReplica
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
@@ -94,11 +104,84 @@ pub fn init(level: &str, format: LogFormat, replica: &str) -> anyhow::Result<()>
     match format {
         LogFormat::Json => b
             .fmt_fields(JsonFields::new())
-            .event_format(JsonWithReplica {
-                replica: replica.to_owned(),
-            })
+            .event_format(JsonWithReplica::new(replica))
             .try_init(),
         LogFormat::Text => b.try_init(),
     }
     .map_err(|e| anyhow::anyhow!("init tracing: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    /// Fields recorded with `?` put Rust `Debug` syntax into the JSON. Use `%`, a plain
+    /// value, or `crate::telemetry::joined` instead. Entries are `path:line` prefixes.
+    const ALLOWED: &[&str] = &[];
+
+    fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                sources(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let name = p.file_name().unwrap().to_string_lossy();
+                if !(name.starts_with("tests") || name.starts_with("test_")) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    fn debug_field(line: &str) -> bool {
+        let t = line.trim_start();
+        if t.starts_with("//") {
+            return false;
+        }
+        let b = line.as_bytes();
+        let starts_ident = |i: usize| {
+            b.get(i)
+                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        };
+        let after = |pat: &str| {
+            line.match_indices(pat)
+                .any(|(i, _)| starts_ident(i + pat.len()))
+        };
+        after("= ?")
+            || (t.starts_with('?') && starts_ident(line.len() - t.len() + 1))
+            || (line.contains("!(") && (after("(?") || after(", ?")))
+    }
+
+    #[test]
+    fn no_log_field_is_recorded_with_debug() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        let mut found = Vec::new();
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            let live = text.split("#[cfg(test)]").next().unwrap_or_default();
+            for (n, line) in live.lines().enumerate() {
+                if debug_field(line) {
+                    let rel = f.strip_prefix(&root).unwrap().display();
+                    let at = format!("{rel}:{}", n + 1);
+                    if !ALLOWED.iter().any(|a| at.starts_with(a)) {
+                        found.push(format!("{at}: {}", line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "`?` log fields:\n{}", found.join("\n"));
+    }
+
+    #[test]
+    fn the_scan_sees_debug_fields() {
+        assert!(debug_field("info!(a = ?b, \"m\");"));
+        assert!(debug_field("info!(?names, \"m\");"));
+        assert!(debug_field("info!(x = 1, ?names, \"m\");"));
+        assert!(debug_field("    ?names,"));
+        assert!(!debug_field("    ?;"));
+        assert!(!debug_field("info!(a = %b, \"m\");"));
+        assert!(!debug_field("    // info!(a = ?b)"));
+    }
 }
