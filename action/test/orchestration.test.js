@@ -224,3 +224,18 @@ test('a POST cut after it was sent is repeated with the same key, and the key ma
   const pub = require('node:crypto').createPublicKey(priv).export({ type: 'spki', format: 'pem' });
   assert.equal(pub, keys[0]);
 });
+
+test('an untrusted API certificate fails on the first attempt with the ca-cert hint', { skip }, async (t) => {
+  const f = await fixture(t);
+  const env = { ...f.env, INPUT_POOLS: 'ci/a', 'INPUT_CA-CERT': '', NODE_EXTRA_CA_CERTS: '', SSL_CERT_FILE: '' };
+  delete env.NODE_EXTRA_CA_CERTS;
+  delete env.SSL_CERT_FILE;
+  const started = Date.now();
+  const m = await main(env);
+  assert.notEqual(m.code, 0, m.out);
+  assert.match(m.out, /TLS certificate verification failed \((DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE)\)/);
+  assert.match(m.out, /`ca-cert` input.*NODE_EXTRA_CA_CERTS/);
+  assert.doesNotMatch(m.out, /retrying/);
+  assert.equal(f.calls.length, 0);
+  assert.ok(Date.now() - started < 900, 'no backoff wait');
+});

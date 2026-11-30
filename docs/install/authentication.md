@@ -46,6 +46,25 @@ A caller that matches no rule gets `404 pool_not_found`, the same answer as for 
 
 The field reference is [BuildKitPool](../reference/buildkitpool.md), under `spec.access`.
 
+<a id="rule-changes-and-queued-claims"></a>
+
+### Rule changes and queued requests
+
+The rules are checked when a request arrives. An API request admitted then waits in the queue without a second check, so a rule removed later does not stop it: its pending claims can still bind and get a certificate until their queue timeout, at most the pool's `allocation.maxQueueTimeout`. In-cluster claims are checked again on every pass and stop at once.
+
+To cut off a caller during an incident, remove its rule, then delete its pending claims in the release namespace:
+
+```bash
+kubectl -n <release-namespace> get buildkitclaims \
+  -o custom-columns=NAME:.metadata.name,POOL:.spec.poolRef.name,OWNER:.spec.owner,PHASE:.status.phase
+kubectl -n <release-namespace> delete buildkitclaim <name>
+```
+
+A lower `allocation.maxQueueTimeout` shortens the window for every request.
+
+A pool that is deleted and created again under the same namespace and name is a new pool. Requests queued under the old one fail with `PoolNotFound` and are not served by the new one, whatever its rules.
+
+
 ### `oidc` rules
 
 An `oidc` rule names an issuer and a map of claims. Every listed claim must match.

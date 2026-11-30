@@ -410,7 +410,7 @@ rules:
     - update
   - apiGroups: [""]
     resources: [secrets]
-    verbs: [get, create, delete]
+    verbs: [create, delete]
 
 ---
 # Source: buildkit-controller/templates/registry.yaml

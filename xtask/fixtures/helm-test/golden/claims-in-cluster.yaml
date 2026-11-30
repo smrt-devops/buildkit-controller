@@ -439,7 +439,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [secrets]
-    verbs: [get, create, delete]
+    verbs: [create, delete]
 
 ---
 # Source: buildkit-controller/templates/rbac.yaml

@@ -190,6 +190,7 @@ The Action fails the step with one of these messages. API errors read `<what> fa
 | `invalid pool "...": expected <namespace>/<pool>` | A `pools` entry is not two DNS labels joined by `/`. |
 | `invalid duration`, `invalid cache`, `invalid cache-key`, `invalid cache-mode` | An input does not match its rule. The message names the rule. |
 | `NODE_EXTRA_CA_CERTS names ..., which cannot be read` (or `SSL_CERT_FILE`) | The variable points at a missing file. Fix the path or set `ca-cert`. |
+| `TLS certificate verification failed (UNABLE_TO_GET_ISSUER_CERT_LOCALLY)` (or another certificate code) | The runner does not trust the API certificate. The Action does not retry a certificate error. Set `ca-cert`, or point `NODE_EXTRA_CA_CERTS` at the CA. |
 | `list pools failed: HTTP 401 unauthenticated` | The controller refused the token: wrong `audience`, or the issuer is not in `auth.oidc`. |
 | `pool ns/name not found or not accessible` | The pool does not exist, or no access rule admits this workflow. The API does not tell the two apart. Check the rules against the token's claims. |
 | `pool ns/name is not ready` | The pool's `Ready` condition is not True. See [Pool conditions](../operate/troubleshooting.md#pool-conditions). |
