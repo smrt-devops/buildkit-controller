@@ -128,7 +128,7 @@ impl EdgeActivity {
             }
             Write::Gone => true,
             w => {
-                warn!(claim = name, outcome = ?w, "recording edge activity on a claim");
+                warn!(claim = name, outcome = %w, "recording edge activity on a claim");
                 false
             }
         }

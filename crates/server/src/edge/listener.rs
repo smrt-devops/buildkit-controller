@@ -527,7 +527,10 @@ async fn serve_edge(
         }
     }
     ready.set();
-    info!(addr = ?listener.local_addr().ok(), "edge listening");
+    info!(
+        addr = listener.local_addr().ok().map(|a| a.to_string()),
+        "edge listening"
+    );
 
     let shared = Arc::new(Shared {
         handler,
@@ -660,7 +663,7 @@ impl Shared {
     fn assign(&self, slot: &HandshakeSlot, peer: SocketAddr, via: Option<SocketAddr>) {
         if let Some((e, t)) = self.handshakes.assign(slot, peer.ip()) {
             self.metrics.for_transport(t).outcome(None, e.label());
-            debug!(peer = %peer, via = ?via, "edge per-address handshake limit reached; evicted the oldest");
+            debug!(peer = %peer, via = via.map(|a| a.to_string()), "edge per-address handshake limit reached; evicted the oldest");
         }
     }
 }

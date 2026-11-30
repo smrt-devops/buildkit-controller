@@ -43,6 +43,19 @@ pub enum Write {
     Refused(String),
 }
 
+impl std::fmt::Display for Write {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Done => f.write_str("done"),
+            Self::Exists => f.write_str("exists"),
+            Self::Gone => f.write_str("gone"),
+            Self::Stale => f.write_str("stale"),
+            Self::Unknown => f.write_str("unknown"),
+            Self::Refused(why) => write!(f, "refused: {why}"),
+        }
+    }
+}
+
 /// The calls allocation makes.
 pub trait Backend: Send + Sync + 'static {
     /// `application/json-patch+json` on a pod.
@@ -217,7 +230,7 @@ impl Backend for KubeBackend {
         Box::pin(async move {
             match written(done(t, api.delete(&name, &dp)).await) {
                 Write::Done | Write::Gone => Ok(()),
-                w => Err(format!("{w:?}")),
+                w => Err(w.to_string()),
             }
         })
     }

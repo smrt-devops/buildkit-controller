@@ -114,7 +114,7 @@ impl Component for EdgeComponent {
             let proxy_protocol =
                 ProxyProtocol::from_config(&edge.proxy_protocol, ctx.metrics(), "edge")?;
             if proxy_protocol.is_on() {
-                info!(trusted = ?proxy_protocol.trusted(), "edge reads PROXY protocol v2 from trusted sources");
+                info!(trusted = %crate::telemetry::joined(proxy_protocol.trusted()), "edge reads PROXY protocol v2 from trusted sources");
             }
             let addr = ctx.config().listen.edge;
             let listener = crate::runtime::listen::bind(addr)?;

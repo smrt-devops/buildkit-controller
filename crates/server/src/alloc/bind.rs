@@ -344,7 +344,12 @@ impl Binder {
                 .is_none_or(|u| p.metadata.uid.as_deref() == Some(u))
         });
         if pool.is_some() && same.is_none() {
-            info!(namespace = ns, claim = ?c.metadata.name, reason = "pool_replaced", "claim refused");
+            info!(
+                namespace = ns,
+                claim = c.metadata.name.as_deref(),
+                reason = "pool_replaced",
+                "claim refused"
+            );
         }
         let admitted = same.filter(|p| {
             caller.identity.as_ref().is_none_or(|id| {
@@ -353,7 +358,12 @@ impl Binder {
         });
         let Some(pool) = admitted else {
             if same.is_some() {
-                info!(namespace = ns, claim = ?c.metadata.name, reason = "access_denied", "claim refused");
+                info!(
+                    namespace = ns,
+                    claim = c.metadata.name.as_deref(),
+                    reason = "access_denied",
+                    "claim refused"
+                );
             }
             return self.no_pool(c, now, pass).await;
         };
@@ -643,7 +653,7 @@ impl Binder {
                 return;
             }
             w => {
-                warn!(namespace = ns, claim = name, outcome = ?w, "writing bound claim status");
+                warn!(namespace = ns, claim = name, outcome = %w, "writing bound claim status");
                 pass.retry = true;
                 return;
             }
@@ -683,7 +693,7 @@ impl Binder {
             let sname = secret_name(name);
             let d = self.backend.delete_secret(ns, &sname, suid).await;
             if !matches!(d, Write::Done | Write::Gone) {
-                warn!(namespace = ns, secret = %sname, outcome = ?d, "deleting unrecorded claim secret");
+                warn!(namespace = ns, secret = %sname, outcome = %d, "deleting unrecorded claim secret");
             }
         }
         w
@@ -713,7 +723,7 @@ impl Binder {
                 };
                 let w = self.backend.delete_secret(ns, &sname, old).await;
                 if !matches!(w, Write::Done | Write::Gone) {
-                    warn!(namespace = ns, secret = %sname, outcome = ?w, "deleting stale claim secret");
+                    warn!(namespace = ns, secret = %sname, outcome = %w, "deleting stale claim secret");
                     return Secreted::Retry;
                 }
                 self.backend.create_secret(secret).await
@@ -729,7 +739,7 @@ impl Binder {
                 format!("secret create refused: {m}"),
             ),
             Err(w) => {
-                warn!(namespace = ns, secret = %sname, outcome = ?w, "creating claim secret");
+                warn!(namespace = ns, secret = %sname, outcome = %w, "creating claim secret");
                 Secreted::Retry
             }
         }
@@ -802,7 +812,7 @@ impl Binder {
         {
             Write::Done | Write::Gone => {}
             Write::Stale => pass.retry = true,
-            w => warn!(namespace = ns, claim = name, outcome = ?w, "writing pending claim status"),
+            w => warn!(namespace = ns, claim = name, outcome = %w, "writing pending claim status"),
         }
     }
 
@@ -859,7 +869,7 @@ impl Binder {
                 return;
             }
             w => {
-                warn!(namespace = ns, claim = name, outcome = ?w, "writing failed claim status");
+                warn!(namespace = ns, claim = name, outcome = %w, "writing failed claim status");
                 if let Some(uid) = &c.metadata.uid {
                     self.memory().bound.remove(uid);
                 }

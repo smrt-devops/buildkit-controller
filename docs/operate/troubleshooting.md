@@ -10,6 +10,7 @@ Start with the symptom in the index, then follow its section. Commands use the d
 | A job waits, then fails with `503 pool_exhausted` | `kubectl get bkp -n ci` | [Builds wait in the queue](#builds-wait-in-the-queue) |
 | A job fails with `401`, `404` or another `503` | The error code in the job log | [API errors](#api-errors) |
 | `docker buildx` stalls or fails to connect through the tunnel | The job's "buildkit tunnel forwarder errors" group | [Tunnel failures](#tunnel-failures) |
+| The gateway logs `ConfigMap ... ca-bundle not found` just after `helm install` | Wait a few seconds | [Gateway errors on a fresh install](#gateway-errors-on-a-fresh-install) |
 | TLS errors on a `tcp://` endpoint | `buildkit_edge_connections_total` | [Certificate errors](#certificate-errors) |
 | A build fails part-way through | `buildkit_releases_total` | [Builds fail mid-way](#builds-fail-mid-way) |
 | A `BuildKitClaim` stays `Pending` or ends `Failed` | The claim's `Bound` condition | [Claims that do not bind](#claims-that-do-not-bind) |
@@ -107,6 +108,12 @@ A build that stalls or times out in `docker buildx` with the default tunnel usua
 - No log lines at all. Check `buildkit_edge_connections_total{transport="tunnel"}`, which counts the connections that came through `/v1/tunnel` and their outcomes. `transport="tcp"` counts the edge port. A build that shows only `tcp` is not tunnelling.
 
 A tunnel that opened and then closed mid-build was idle for longer than a gateway allows, or lost its client. The controller pings every 20 seconds and closes a tunnel only after two pings in a row went unanswered with nothing else from the client, so check the gateway's idle timeouts first (see [Exposure](../install/exposure.md)).
+
+## Gateway errors on a fresh install
+
+On a fresh install, Envoy Gateway (or another gateway that resolves `BackendTLSPolicy` CA references) can log `failed to process CACertificateRef for BackendTLSPolicy ... ConfigMap "buildkit-controller-ca-bundle" not found`. `helm install` creates the `buildkit-controller-api` policy before the controller, once it is leader, creates its CA and writes that ConfigMap. The errors last a few seconds and stop on their own. The API route has no ready backend in that window anyway.
+
+If they continue after the controller has started, check that a replica holds the [leader Lease](#no-leader) and that the ConfigMap exists: `kubectl -n buildkit-system get configmap buildkit-controller-ca-bundle`.
 
 ## Certificate errors
 

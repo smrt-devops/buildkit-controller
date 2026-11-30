@@ -487,12 +487,17 @@ async fn abandon(b: &Binder, c: &BuildKitClaim) -> Option<&'static str> {
     // delivered, which moved the resourceVersion, and the delete is refused.
     match b.backend().delete_claim_at(ns, name, uid, rv).await {
         Write::Done => {
-            info!(namespace = ns, claim = name, phase = ?claims::phase(c), "deleted an abandoned claim");
+            info!(
+                namespace = ns,
+                claim = name,
+                phase = claims::phase(c).as_str(),
+                "deleted an abandoned claim"
+            );
             Some("abandoned")
         }
         Write::Gone => None,
         w => {
-            warn!(namespace = ns, claim = name, outcome = ?w, "deleting an abandoned claim");
+            warn!(namespace = ns, claim = name, outcome = %w, "deleting an abandoned claim");
             None
         }
     }
@@ -507,7 +512,7 @@ async fn collect(b: &Binder, c: &BuildKitClaim) -> Option<&'static str> {
             Some("collected")
         }
         w => {
-            warn!(namespace = ns, claim = name, outcome = ?w, "deleting finished claim");
+            warn!(namespace = ns, claim = name, outcome = %w, "deleting finished claim");
             None
         }
     }
@@ -544,7 +549,7 @@ async fn sweep(
             "released"
         };
         if b.retire(ns, pool, p, id, why).await {
-            info!(namespace = ns, pool = %pool, pod = ?p.metadata.name, alloc_id = id, reason = why, "released worker of a gone or ended claim");
+            info!(namespace = ns, pool = %pool, pod = p.metadata.name.as_deref(), alloc_id = id, reason = why, "released worker of a gone or ended claim");
             done.push("released");
         }
     }
@@ -565,7 +570,7 @@ async fn write_status(
         // Gone, or changed since it was read: the next tidy pass decides again.
         Write::Gone | Write::Stale => false,
         w => {
-            warn!(namespace = ns, claim = name, outcome = ?w, "writing claim status");
+            warn!(namespace = ns, claim = name, outcome = %w, "writing claim status");
             false
         }
     }

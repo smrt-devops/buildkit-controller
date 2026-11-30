@@ -120,7 +120,7 @@ impl Hosts {
                 }
             };
             if new.addrs != old.addrs || new.failed.is_some() != old.failed.is_some() {
-                debug!(host = %name, addrs = ?new.addrs, "allowHosts addresses changed");
+                debug!(host = %name, addrs = %crate::telemetry::joined(&new.addrs), "allowHosts addresses changed");
             }
             known.insert(name.clone(), new);
         }

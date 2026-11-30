@@ -4,7 +4,10 @@ All notable changes are listed here, newest first.
 
 ## Unreleased
 
-Nothing yet.
+### Fixed
+
+- Controller JSON logs carry plain values. Lists such as a pass's `actions` are comma-joined strings, names and outcomes no longer show Rust Debug syntax such as `Some("x")`, and the pass line reports `requeue_ms` as a number in place of `requeue_s`, left out for deadlines more than 30 days away.
+- The troubleshooting page explains the `BackendTLSPolicy` errors a gateway logs for a few seconds after a fresh install, until the controller writes the `<fullname>-ca-bundle` ConfigMap.
 
 ## 0.7.0
 

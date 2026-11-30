@@ -223,7 +223,7 @@ async fn authorizer(
         .filter(|n| !n.is_empty())
         .cloned()
         .collect();
-    info!(?namespaces, "watching worker pods, [] = all namespaces");
+    info!(namespaces = %crate::telemetry::joined(&namespaces), "watching worker pods, [] = all namespaces");
     let (pools, pods, _) = crate::runtime::stores::worker_watches_except(
         &client,
         &namespaces,

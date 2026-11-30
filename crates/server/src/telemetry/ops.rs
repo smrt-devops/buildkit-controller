@@ -98,7 +98,10 @@ async fn serve_with(
     stop: CancellationToken,
     header_timeout: Duration,
 ) -> anyhow::Result<()> {
-    tracing::info!(addr = ?listener.local_addr().ok(), "ops server listening");
+    tracing::info!(
+        addr = listener.local_addr().ok().map(|a| a.to_string()),
+        "ops server listening"
+    );
     let app = router(state);
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut conns = JoinSet::new();
