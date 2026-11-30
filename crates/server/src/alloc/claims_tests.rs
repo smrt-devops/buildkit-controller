@@ -381,7 +381,14 @@ fn statuses_and_the_secret() {
         keys,
         ["ca.crt", "endpoint", "server-name", "tls.crt", "tls.key"]
     );
-    assert!(controlled_by(&s, "u1") && !controlled_by(&s, "u2"));
+    let owners = s.metadata.owner_references.as_deref().unwrap();
+    assert_eq!(
+        owners
+            .iter()
+            .map(|o| (o.uid.as_str(), o.controller))
+            .collect::<Vec<_>>(),
+        [("u1", Some(true))]
+    );
     let no_ca = secret(&c, &binding("a1"), "KEY", None).unwrap();
     assert!(!no_ca.data.unwrap().contains_key("ca.crt"));
 }

@@ -408,9 +408,12 @@ rules:
     - get
     - patch
     - update
+  - apiGroups: [buildkit.smrt-devops.net]
+    resources: [buildkitclaims]
+    verbs: [patch]
   - apiGroups: [""]
     resources: [secrets]
-    verbs: [get, create, delete]
+    verbs: [create, delete]
 
 ---
 # Source: buildkit-controller/templates/registry.yaml

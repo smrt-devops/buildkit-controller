@@ -512,15 +512,21 @@ impl Backend for NoBackend {
     ) -> BoxFuture<'static, Write> {
         Box::pin(async { Write::Unknown })
     }
-    fn get_secret(
+    fn annotate_claim_at(
         &self,
         _: &str,
         _: &str,
-    ) -> BoxFuture<'static, Result<Option<k8s_openapi::api::core::v1::Secret>, Write>> {
-        Box::pin(async { Ok(None) })
+        _: &str,
+        _: &str,
+        _: std::collections::BTreeMap<String, String>,
+    ) -> BoxFuture<'static, Result<String, Write>> {
+        Box::pin(async { Err(Write::Unknown) })
     }
-    fn create_secret(&self, _: k8s_openapi::api::core::v1::Secret) -> BoxFuture<'static, Write> {
-        Box::pin(async { Write::Unknown })
+    fn create_secret(
+        &self,
+        _: k8s_openapi::api::core::v1::Secret,
+    ) -> BoxFuture<'static, Result<String, Write>> {
+        Box::pin(async { Err(Write::Unknown) })
     }
     fn delete_secret(&self, _: &str, _: &str, _: &str) -> BoxFuture<'static, Write> {
         Box::pin(async { Write::Gone })

@@ -458,24 +458,20 @@ async fn finish(
     c: &BuildKitClaim,
     status: &buildkit_controller_api::claim::BuildKitClaimStatus,
 ) -> bool {
-    let Some((ns, _, uid)) = names(c) else {
+    let Some((ns, _, _)) = names(c) else {
         return false;
     };
-    if let Some(secret) = c.status.as_ref().and_then(|s| s.secret_name.as_deref()) {
-        match b.backend().get_secret(ns, secret).await {
-            Ok(Some(s)) if claims::controlled_by(&s, uid) => {
-                // The uid precondition spares a Secret recreated since the read.
-                let suid = s.metadata.uid.unwrap_or_default();
-                if !matches!(
-                    b.backend().delete_secret(ns, secret, &suid).await,
-                    Write::Done | Write::Gone
-                ) {
-                    return false;
-                }
-            }
-            Ok(_) => {}
-            Err(_) => return false,
-        }
+    // Only the Secret the claim recorded creating, by uid: the controller
+    // cannot read Secrets in claim namespaces. A claim bound before the uid
+    // was recorded leaves its Secret to garbage collection with the claim.
+    let secret = c.status.as_ref().and_then(|s| s.secret_name.as_deref());
+    if let (Some(secret), Some(suid)) = (secret, claims::recorded_uid(c, claims::ANN_SECRET_UID))
+        && !matches!(
+            b.backend().delete_secret(ns, secret, suid).await,
+            Write::Done | Write::Gone
+        )
+    {
+        return false;
     }
     write_status(b, c, status).await
 }

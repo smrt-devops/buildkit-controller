@@ -529,7 +529,7 @@ impl Front {
     /// Everything that can fail on the caller's input happens here, before
     /// the claim exists: the pool and its access rules, readiness, TTL, queue
     /// timeout and key.
-    fn claim_for(
+    pub(super) fn claim_for(
         &self,
         who: &Identity,
         req: &CreateAllocationRequest,
@@ -603,6 +603,10 @@ impl Front {
                 .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
                 .to_string(),
         );
+        // The binder serves the claim only from the pool this check admitted.
+        if let Some(uid) = &pool.metadata.uid {
+            annotations.insert(claims::ANN_POOL_UID.to_owned(), uid.clone());
+        }
         if let Some(b) = cache::branch_scope(&pool, who) {
             annotations.insert(ANN_BRANCH_SCOPE.to_owned(), b);
         }

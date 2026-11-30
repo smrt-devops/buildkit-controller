@@ -83,6 +83,17 @@ pub trait Backend: Send + Sync + 'static {
         uid: &str,
         annotations: BTreeMap<String, String>,
     ) -> BoxFuture<'static, Write>;
+    /// Merge `annotations` into a claim's metadata, if the claim still has
+    /// `uid` and `resource_version` (a 409 otherwise, which is
+    /// [`Write::Stale`]). `Ok` holds the claim's new resourceVersion.
+    fn annotate_claim_at(
+        &self,
+        ns: &str,
+        name: &str,
+        uid: &str,
+        resource_version: &str,
+        annotations: BTreeMap<String, String>,
+    ) -> BoxFuture<'static, Result<String, Write>>;
     /// Merge-patch a claim's status, if the claim is still at `resource_version`
     /// (a 409 otherwise, which is [`Write::Stale`]).
     fn patch_claim_status(
@@ -92,11 +103,9 @@ pub trait Backend: Send + Sync + 'static {
         resource_version: &str,
         status: &BuildKitClaimStatus,
     ) -> BoxFuture<'static, Write>;
-    /// `GET` a Secret; `Ok(None)` on 404.
-    fn get_secret(&self, ns: &str, name: &str)
-    -> BoxFuture<'static, Result<Option<Secret>, Write>>;
-    /// `POST` a Secret.
-    fn create_secret(&self, secret: Secret) -> BoxFuture<'static, Write>;
+    /// `POST` a Secret; `Ok` holds the uid of the Secret created. There is no
+    /// `GET`: the controller may not read Secrets in claim namespaces.
+    fn create_secret(&self, secret: Secret) -> BoxFuture<'static, Result<String, Write>>;
     /// `DELETE` a Secret with a uid precondition.
     fn delete_secret(&self, ns: &str, name: &str, uid: &str) -> BoxFuture<'static, Write>;
 }
@@ -275,6 +284,28 @@ impl Backend for KubeBackend {
         )
     }
 
+    fn annotate_claim_at(
+        &self,
+        ns: &str,
+        name: &str,
+        uid: &str,
+        resource_version: &str,
+        annotations: BTreeMap<String, String>,
+    ) -> BoxFuture<'static, Result<String, Write>> {
+        let (api, name, t) = (self.api::<BuildKitClaim>(ns), name.to_owned(), self.timeout);
+        // The uid and resourceVersion in the patch are preconditions.
+        let body = Patch::Merge(json!({"metadata": {
+            "uid": uid, "resourceVersion": resource_version, "annotations": annotations,
+        }}));
+        Box::pin(async move {
+            match tokio::time::timeout(t, api.patch(&name, &PatchParams::default(), &body)).await {
+                Ok(Ok(c)) => c.metadata.resource_version.ok_or(Write::Unknown),
+                Ok(Err(e)) => Err(status_write_of(Ok(e))),
+                Err(e) => Err(status_write_of(Err(e))),
+            }
+        })
+    }
+
     fn patch_claim_status(
         &self,
         ns: &str,
@@ -295,19 +326,14 @@ impl Backend for KubeBackend {
         })
     }
 
-    fn get_secret(
-        &self,
-        ns: &str,
-        name: &str,
-    ) -> BoxFuture<'static, Result<Option<Secret>, Write>> {
-        let (api, name, t) = (self.api::<Secret>(ns), name.to_owned(), self.timeout);
-        Box::pin(async move { done(t, api.get_opt(&name)).await })
-    }
-
-    fn create_secret(&self, secret: Secret) -> BoxFuture<'static, Write> {
+    fn create_secret(&self, secret: Secret) -> BoxFuture<'static, Result<String, Write>> {
         let ns = secret.metadata.namespace.clone().unwrap_or_default();
         let (api, t) = (self.api::<Secret>(&ns), self.timeout);
-        Box::pin(async move { written(done(t, api.create(&PostParams::default(), &secret)).await) })
+        Box::pin(async move {
+            let s = done(t, api.create(&PostParams::default(), &secret)).await?;
+            // A created object always has a uid; without one the outcome is unclear.
+            s.metadata.uid.ok_or(Write::Unknown)
+        })
     }
 
     fn delete_secret(&self, ns: &str, name: &str, uid: &str) -> BoxFuture<'static, Write> {

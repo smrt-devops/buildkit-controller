@@ -16,7 +16,7 @@ claims:
 The chart then grants the controller what it needs, and nothing more:
 
 - read and status write on `buildkitclaims` across namespaces. With `watchNamespaces` set, it gets these as a Role in each `claims.namespaces` namespace instead;
-- Secret `get`, `create` and `delete` through a Role in each listed namespace only.
+- Secret `create` and `delete`, and `patch` on `buildkitclaims`, through a Role in each listed namespace only. The controller cannot read Secrets there: it records on each claim the uid of the Secret it created, and deletes only that Secret.
 
 A claim in a namespace that is not listed fails with reason `NamespaceNotServed`. With `watchNamespaces` set, a claim in an unlisted namespace is not seen at all and gets no status. The release namespace is refused: the API's own claims live there.
 
@@ -127,7 +127,7 @@ In Argo Workflows a `resource` template can create the claim with `successCondit
 | `QueueTimeout` | `Failed` | The claim was still pending at its queue timeout. | Raise `scaling.max` or the timeout, then create a new claim. |
 | `InvalidRequest` | `Failed` | A `ttl` outside the pool's bounds, or a `queueTimeout`, key or cache choice the pool does not allow. | Create a new claim with valid values. |
 | `NamespaceNotServed` | `Failed` | The namespace is not in `claims.namespaces`. | Add it and upgrade, then create a new claim. |
-| `SecretConflict` | `Failed` | A Secret `<claim>-buildkit` exists that the claim does not own. | Rename the claim or remove the Secret. |
+| `SecretConflict` | `Pending`, then `Failed` | A Secret `<claim>-buildkit` exists that the claim did not create. The controller never deletes it. The claim waits 30 s for it to go, which covers the Secret of an earlier claim of the same name that garbage collection removes, then fails. | Rename the claim or remove the Secret, then create a new claim. |
 | `SecretRejected` | `Failed` | The API server refused the Secret with a final error, a 4xx other than 401, 409 and 429, for example from a quota or an admission policy. The controller retires the worker first. | Fix the policy, then create a new claim. |
 | `Allocated` | `Bound` | A worker is bound and the Secret exists. | Build. |
 | `Expired` | `Expired` | The TTL ran out. The Secret is deleted. | Create a new claim. |

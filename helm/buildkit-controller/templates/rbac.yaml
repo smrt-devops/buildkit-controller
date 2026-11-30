@@ -163,9 +163,13 @@ rules:
   {{- if $watch }}
   {{- toYaml $claimRules | nindent 2 }}
   {{- end }}
+  {{- /* patch records the uid of the Secret the controller created on the claim, so it can delete that Secret without reading Secrets. */}}
+  - apiGroups: [buildkit.smrt-devops.net]
+    resources: [buildkitclaims]
+    verbs: [patch]
   - apiGroups: [""]
     resources: [secrets]
-    verbs: [get, create, delete]
+    verbs: [create, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

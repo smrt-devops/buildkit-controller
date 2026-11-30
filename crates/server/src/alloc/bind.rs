@@ -8,7 +8,7 @@
 //! new one; a leader that dies between the pod patch and the status write
 //! loses nothing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -43,6 +43,22 @@ const RECENT: Duration = Duration::from_secs(30);
 /// After a lost or unknown pod patch, the pool's next pass comes this soon:
 /// the pod store lags, and no event may follow.
 const RETRY: Duration = Duration::from_secs(1);
+
+/// While a Secret of its name that a claim did not create is in the way, the
+/// claim's pool is passed again this often.
+const SECRET_RECHECK: Duration = Duration::from_secs(2);
+
+/// Outcome of writing a claim's Secret.
+enum Secreted {
+    /// Created and recorded; the claim's resourceVersion after the record.
+    Written(String),
+    /// A Secret of this name that the claim did not create is in the way.
+    Foreign(String),
+    /// The claim fails, with this reason and message.
+    Failed(&'static str, String),
+    /// Try again on a later pass.
+    Retry,
+}
 
 /// Static inputs from the config file.
 #[derive(Debug, Clone)]
@@ -319,13 +335,24 @@ impl Binder {
             return;
         };
         let ns = c.metadata.namespace.as_deref().unwrap_or_default();
-        let admitted = pool.filter(|p| {
+        // A claim the front door made under a pool since deleted and created
+        // again, maybe by another team with other rules, is not served by it.
+        // The access check below covers claims with an identity only: the
+        // front door checked a CI claim against the pool it recorded.
+        let same = pool.filter(|p| {
+            claims::recorded_uid(c, claims::ANN_POOL_UID)
+                .is_none_or(|u| p.metadata.uid.as_deref() == Some(u))
+        });
+        if pool.is_some() && same.is_none() {
+            info!(namespace = ns, claim = ?c.metadata.name, reason = "pool_replaced", "claim refused");
+        }
+        let admitted = same.filter(|p| {
             caller.identity.as_ref().is_none_or(|id| {
                 access_rules(p).is_some_and(|r| r.allows(id, &c.spec.pool_ref.namespace))
             })
         });
         let Some(pool) = admitted else {
-            if pool.is_some() {
+            if same.is_some() {
                 info!(namespace = ns, claim = ?c.metadata.name, reason = "access_denied", "claim refused");
             }
             return self.no_pool(c, now, pass).await;
@@ -579,20 +606,26 @@ impl Binder {
             certificate: cert.cert_pem().to_owned(),
             cache: ask.plan.as_ref().map(Plan::response),
         };
-        let secret = match cert.private_key_pem() {
-            None => false,
+        // The status write names the claim's resourceVersion after the
+        // Secret's uid was recorded on it.
+        let (secret, at) = match cert.private_key_pem() {
+            None => (false, rv(c).to_owned()),
             Some(key_pem) => {
                 let ca_pem = self.certs.ca_cert_pem(ca);
                 match self
                     .write_secret(c, &binding, &key_pem, ca_pem.as_deref())
                     .await
                 {
-                    Ok(()) => true,
-                    Err(Some((r, message))) => {
+                    Secreted::Written(at) => (true, at),
+                    Secreted::Foreign(sname) => {
+                        let now = OffsetDateTime::now_utc();
+                        return self.secret_conflict(c, ask, &sname, now, pass).await;
+                    }
+                    Secreted::Failed(r, message) => {
                         // The sweep retires the pod of a failed claim.
                         return self.fail(c, r, &message, "internal", pass).await;
                     }
-                    Err(None) => {
+                    Secreted::Retry => {
                         pass.retry = true;
                         return;
                     }
@@ -602,7 +635,7 @@ impl Binder {
         let status = claims::bound_status(c, &binding, secret);
         match self
             .backend
-            .patch_claim_status(ns, name, rv(c), &status)
+            .patch_claim_status(ns, name, &at, &status)
             .await
         {
             Write::Done => {}
@@ -638,52 +671,99 @@ impl Binder {
             alloc_id = %ask.alloc_id, owner = %ask.caller.owner, path, waited_s = waited, "claim bound");
     }
 
-    /// The claim's Secret, fresh: a stale one the claim controls is replaced.
-    /// `Err(Some(reason, message))` fails the claim, `Err(None)` retries it.
+    /// Create the claim's Secret and record its uid on the claim. Without
+    /// `get` on Secrets, a Secret already of that name is replaced only when
+    /// the claim recorded creating it (an earlier pass whose status write was
+    /// lost); the delete names that uid, so another Secret is never touched.
     async fn write_secret(
         &self,
         c: &BuildKitClaim,
         b: &Binding,
         key_pem: &str,
         ca: Option<&str>,
-    ) -> Result<(), Option<(&'static str, String)>> {
+    ) -> Secreted {
         let (ns, name) = claim_names(c);
-        let uid = c.metadata.uid.as_deref().unwrap_or_default();
         let sname = secret_name(name);
-        match self.backend.get_secret(ns, &sname).await {
-            Ok(Some(s)) if !claims::controlled_by(&s, uid) => {
-                return Err(Some((
-                    reason::SECRET_CONFLICT,
-                    format!("secret {sname} exists and this claim does not own it"),
-                )));
-            }
-            Ok(Some(s)) => {
-                let suid = s.metadata.uid.unwrap_or_default();
-                if !matches!(
-                    self.backend.delete_secret(ns, &sname, &suid).await,
-                    Write::Done | Write::Gone
-                ) {
-                    return Err(None);
+        let Some(secret) = claims::secret(c, b, key_pem, ca) else {
+            return Secreted::Retry;
+        };
+        let created = match self.backend.create_secret(secret.clone()).await {
+            Err(Write::Exists) => {
+                let Some(old) = claims::recorded_uid(c, claims::ANN_SECRET_UID) else {
+                    return Secreted::Foreign(sname);
+                };
+                let w = self.backend.delete_secret(ns, &sname, old).await;
+                if !matches!(w, Write::Done | Write::Gone) {
+                    warn!(namespace = ns, secret = %sname, outcome = ?w, "deleting stale claim secret");
+                    return Secreted::Retry;
                 }
+                self.backend.create_secret(secret).await
             }
-            Ok(None) => {}
+            r => r,
+        };
+        let suid = match created {
+            Ok(u) => u,
+            // The recorded Secret was gone or replaced, and another holds the name.
+            Err(Write::Exists) => return Secreted::Foreign(sname),
+            Err(Write::Refused(m)) => {
+                return Secreted::Failed(
+                    reason::SECRET_REJECTED,
+                    format!("secret create refused: {m}"),
+                );
+            }
             Err(w) => {
-                warn!(namespace = ns, secret = %sname, outcome = ?w, "reading claim secret");
-                return Err(None);
-            }
-        }
-        let secret = claims::secret(c, b, key_pem, ca).ok_or(None)?;
-        match self.backend.create_secret(secret).await {
-            Write::Done => Ok(()),
-            Write::Refused(m) => Err(Some((
-                reason::SECRET_REJECTED,
-                format!("secret create refused: {m}"),
-            ))),
-            w => {
                 warn!(namespace = ns, secret = %sname, outcome = ?w, "creating claim secret");
-                Err(None)
+                return Secreted::Retry;
+            }
+        };
+        let uid = c.metadata.uid.as_deref().unwrap_or_default();
+        let ann = BTreeMap::from([(claims::ANN_SECRET_UID.to_owned(), suid.clone())]);
+        match self
+            .backend
+            .annotate_claim_at(ns, name, uid, rv(c), ann)
+            .await
+        {
+            Ok(rv) => Secreted::Written(rv),
+            Err(w) => {
+                // Not recorded, so no later pass could replace it: delete it now.
+                if !matches!(w, Write::Stale | Write::Gone) {
+                    warn!(namespace = ns, claim = name, outcome = ?w, "recording claim secret");
+                }
+                let d = self.backend.delete_secret(ns, &sname, &suid).await;
+                if !matches!(d, Write::Done | Write::Gone) {
+                    warn!(namespace = ns, secret = %sname, outcome = ?d, "deleting unrecorded claim secret");
+                }
+                Secreted::Retry
             }
         }
+    }
+
+    /// A Secret of the claim's name that the claim did not create. Most
+    /// often it belongs to an earlier claim of the same name, and garbage
+    /// collection removes it through its owner reference. The claim waits for
+    /// that, checking every [`SECRET_RECHECK`], and fails after
+    /// [`claims::SECRET_GRACE`]. A Secret it never created is never deleted.
+    async fn secret_conflict(
+        &self,
+        c: &BuildKitClaim,
+        ask: &Ask,
+        sname: &str,
+        now: OffsetDateTime,
+        pass: &mut Pass,
+    ) {
+        let message = format!("secret {sname} exists and this claim did not create it");
+        let since = claims::reason_since(c, reason::SECRET_CONFLICT);
+        if let Some(t) = since
+            && t + claims::SECRET_GRACE <= now
+        {
+            return self
+                .fail(c, reason::SECRET_CONFLICT, &message, "internal", pass)
+                .await;
+        }
+        let end = since.unwrap_or(now) + claims::SECRET_GRACE;
+        pass.until(end.min(now + SECRET_RECHECK));
+        self.wait(c, ask, reason::SECRET_CONFLICT, &message, now, pass)
+            .await;
     }
 
     /// The claim keeps waiting, unless its queue timeout has passed.

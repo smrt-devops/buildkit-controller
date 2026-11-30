@@ -304,22 +304,35 @@ impl Backend for Fake {
         ready(Write::Done)
     }
 
-    fn get_secret(
+    fn annotate_claim_at(
         &self,
         ns: &str,
         name: &str,
-    ) -> BoxFuture<'static, Result<Option<Secret>, Write>> {
-        let s = self
-            .w
-            .lock()
-            .unwrap()
-            .secrets
-            .get(&(ns.to_owned(), name.to_owned()))
-            .cloned();
-        ready(Ok(s))
+        uid: &str,
+        rv: &str,
+        annotations: BTreeMap<String, String>,
+    ) -> BoxFuture<'static, Result<String, Write>> {
+        self.call(format!("annotate_claim_at {name}"));
+        if let Some(out) = self.w.lock().unwrap().annotate_out.pop_front() {
+            return ready(Err(out));
+        }
+        match self.claim(ns, name) {
+            Some(mut c)
+                if c.metadata.uid.as_deref() == Some(uid)
+                    && c.metadata.resource_version.as_deref() == Some(rv) =>
+            {
+                c.metadata
+                    .annotations
+                    .get_or_insert_default()
+                    .extend(annotations);
+                let c = self.put_claim(c);
+                ready(Ok(c.metadata.resource_version.unwrap()))
+            }
+            _ => ready(Err(Write::Stale)),
+        }
     }
 
-    fn create_secret(&self, mut s: Secret) -> BoxFuture<'static, Write> {
+    fn create_secret(&self, mut s: Secret) -> BoxFuture<'static, Result<String, Write>> {
         let key = (
             s.metadata.namespace.clone().unwrap(),
             s.metadata.name.clone().unwrap(),
@@ -327,20 +340,24 @@ impl Backend for Fake {
         self.call(format!("create_secret {}", key.1));
         let mut w = self.w.lock().unwrap();
         if w.secrets.contains_key(&key) {
-            return ready(Write::Exists);
+            return ready(Err(Write::Exists));
         }
-        s.metadata.uid = Some(format!("secret-{}", key.1));
+        w.uid += 1;
+        let uid = format!("secret-{}", w.uid);
+        s.metadata.uid = Some(uid.clone());
         w.secrets.insert(key, s);
-        ready(Write::Done)
+        ready(Ok(uid))
     }
 
-    fn delete_secret(&self, ns: &str, name: &str, _: &str) -> BoxFuture<'static, Write> {
-        self.call(format!("delete_secret {name}"));
-        self.w
-            .lock()
-            .unwrap()
-            .secrets
-            .remove(&(ns.to_owned(), name.to_owned()));
+    /// A uid that is not the Secret's is a 409, which is [`Write::Gone`].
+    fn delete_secret(&self, ns: &str, name: &str, uid: &str) -> BoxFuture<'static, Write> {
+        self.call(format!("delete_secret {name} {uid}"));
+        let mut w = self.w.lock().unwrap();
+        let key = (ns.to_owned(), name.to_owned());
+        if w.secrets.get(&key).and_then(|s| s.metadata.uid.as_deref()) != Some(uid) {
+            return ready(Write::Gone);
+        }
+        w.secrets.remove(&key);
         ready(Write::Done)
     }
 }
@@ -850,7 +867,7 @@ async fn without_an_edge_endpoint_only_the_api_tunnels() {
 }
 
 /// Claims the pool cannot serve fail at once: no `publicKey` in the
-/// controller's namespace, a TTL above `maxTTL`, a Secret name taken, a pool
+/// controller's namespace, a TTL above `maxTTL`, a bad key, a pool
 /// gone past the grace.
 #[tokio::test]
 async fn unservable_claims_fail() {
@@ -887,23 +904,6 @@ async fn unservable_claims_fail() {
             "{n}"
         );
     }
-    // A Secret of the claim's name that it does not control.
-    let mut s = Secret::default();
-    s.metadata.name = Some("taken-buildkit".into());
-    s.metadata.namespace = Some(CI.into());
-    e.fake
-        .w
-        .lock()
-        .unwrap()
-        .secrets
-        .insert((CI.into(), "taken-buildkit".into()), s);
-    e.claim(CI, "taken", 0, json!({}));
-    e.binder.pass(&key()).await;
-    let st = e.fake.status(CI, "taken");
-    assert_eq!(
-        (phase(&st), why(&st).as_str()),
-        (ClaimPhase::Failed, reason::SECRET_CONFLICT)
-    );
     // Another pool: missing. Young claims wait, old ones fail.
     let other = |n: &str, ago| {
         let c = e.claim(OWN, n, ago, json!({"owner": "sa:x/o", "publicKey": *KEY}));
@@ -2048,4 +2048,284 @@ async fn claims_of_an_unlisted_namespace_are_left_alone() {
     assert_eq!(e.binder.pools_waiting(), [key()]);
     e.binder.pass(&key()).await;
     assert_eq!(phase(&e.fake.status(OWN, &id)), ClaimPhase::Bound);
+}
+
+/// A Secret named `uid`, not created for any claim, in the claim namespace.
+fn foreign_secret(e: &Env, name: &str, uid: &str) {
+    let mut s = Secret::default();
+    s.metadata.name = Some(name.into());
+    s.metadata.namespace = Some(CI.into());
+    s.metadata.uid = Some(uid.into());
+    e.fake
+        .w
+        .lock()
+        .unwrap()
+        .secrets
+        .insert((CI.into(), name.into()), s);
+}
+
+fn secret_uid(e: &Env, name: &str) -> Option<String> {
+    e.fake
+        .w
+        .lock()
+        .unwrap()
+        .secrets
+        .get(&(CI.to_owned(), name.to_owned()))
+        .and_then(|s| s.metadata.uid.clone())
+}
+
+/// Moves the claim's condition back `secs` seconds.
+fn age_condition(e: &Env, ns: &str, name: &str, secs: i64) {
+    let mut c = e.fake.claim(ns, name).unwrap();
+    for x in &mut c.status.as_mut().unwrap().conditions {
+        x.last_transition_time =
+            Time(x.last_transition_time.0 - k8s_openapi::jiff::SignedDuration::from_secs(secs));
+    }
+    e.fake.put_claim(c);
+}
+
+/// A bound claim records the uid of the Secret it created, and its status
+/// write names the claim's resourceVersion after that record.
+#[tokio::test]
+async fn a_bound_claim_records_its_secret_uid() {
+    let e = env();
+    e.warm(0);
+    e.claim(CI, "build", 0, json!({}));
+    e.binder.pass(&key()).await;
+    let c = e.fake.claim(CI, "build").unwrap();
+    assert_eq!(phase(&e.fake.status(CI, "build")), ClaimPhase::Bound);
+    assert_eq!(
+        claims::recorded_uid(&c, claims::ANN_SECRET_UID).map(str::to_owned),
+        secret_uid(&e, "build-buildkit")
+    );
+}
+
+/// A Secret of the claim's name that the claim did not create (no uid
+/// recorded) is never deleted. The claim waits `SecretConflict`, and fails
+/// once the grace has passed.
+#[tokio::test]
+async fn a_foreign_secret_is_kept_and_fails_the_claim_after_the_grace() {
+    let e = env();
+    e.warm(0);
+    foreign_secret(&e, "taken-buildkit", "theirs");
+    e.claim(CI, "taken", 0, json!({}));
+    let next = e.binder.pass(&key()).await;
+    let st = e.fake.status(CI, "taken");
+    assert_eq!(
+        (phase(&st), why(&st).as_str()),
+        (ClaimPhase::Pending, reason::SECRET_CONFLICT)
+    );
+    assert!(
+        next.is_some_and(|d| d <= Duration::from_secs(4)),
+        "{next:?}"
+    );
+    // Within the grace it keeps waiting.
+    e.binder.pass(&key()).await;
+    assert_eq!(phase(&e.fake.status(CI, "taken")), ClaimPhase::Pending);
+    age_condition(&e, CI, "taken", 31);
+    e.binder.pass(&key()).await;
+    let st = e.fake.status(CI, "taken");
+    assert_eq!(
+        (phase(&st), why(&st).as_str()),
+        (ClaimPhase::Failed, reason::SECRET_CONFLICT)
+    );
+    assert!(st.conditions[0].message.contains("taken-buildkit"));
+    assert_eq!(secret_uid(&e, "taken-buildkit").as_deref(), Some("theirs"));
+    assert!(
+        !e.fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("delete_secret")),
+        "{:?}",
+        e.fake.calls()
+    );
+}
+
+/// A Secret of an earlier claim of the same name goes (garbage collection)
+/// within the grace: the waiting claim then binds.
+#[tokio::test]
+async fn a_claim_binds_once_an_earlier_claims_secret_is_gone() {
+    let e = env();
+    e.warm(0);
+    foreign_secret(&e, "build-buildkit", "earlier");
+    e.claim(CI, "build", 0, json!({}));
+    e.binder.pass(&key()).await;
+    assert_eq!(why(&e.fake.status(CI, "build")), reason::SECRET_CONFLICT);
+    e.fake
+        .w
+        .lock()
+        .unwrap()
+        .secrets
+        .remove(&(CI.to_owned(), "build-buildkit".to_owned()));
+    e.binder.pass(&key()).await;
+    assert_eq!(phase(&e.fake.status(CI, "build")), ClaimPhase::Bound);
+    assert!(secret_uid(&e, "build-buildkit").is_some_and(|u| u != "earlier"));
+}
+
+/// The claim's own Secret from a pass whose status write was lost is
+/// deleted by its recorded uid and created again.
+#[tokio::test]
+async fn the_claims_own_secret_from_a_lost_pass_is_replaced() {
+    let e = env();
+    e.warm(0);
+    e.claim(CI, "build", 0, json!({}));
+    e.fake.w.lock().unwrap().status_out.push_back(Write::Stale);
+    e.binder.pass(&key()).await;
+    assert_eq!(phase(&e.fake.status(CI, "build")), ClaimPhase::Pending);
+    let first = secret_uid(&e, "build-buildkit").unwrap();
+    e.binder.pass(&key()).await;
+    let s = e.fake.status(CI, "build");
+    assert_eq!(phase(&s), ClaimPhase::Bound);
+    let second = secret_uid(&e, "build-buildkit").unwrap();
+    assert_ne!(first, second);
+    let c = e.fake.claim(CI, "build").unwrap();
+    assert_eq!(
+        claims::recorded_uid(&c, claims::ANN_SECRET_UID),
+        Some(second.as_str())
+    );
+    assert!(
+        e.fake
+            .calls()
+            .contains(&format!("delete_secret build-buildkit {first}"))
+    );
+    // The Secret holds the key of the certificate in status.
+    let crt = e.fake.w.lock().unwrap().secrets[&(CI.to_owned(), "build-buildkit".to_owned())]
+        .data
+        .clone()
+        .unwrap()["tls.crt"]
+        .0
+        .clone();
+    assert_eq!(String::from_utf8(crt).unwrap(), s.certificate.unwrap());
+}
+
+/// A recorded uid that is not the Secret's (it was replaced by someone else,
+/// or a tenant wrote the annotation): the uid precondition refuses the
+/// delete, the Secret stays, and the claim waits `SecretConflict`.
+#[tokio::test]
+async fn a_recorded_uid_never_deletes_another_secret() {
+    let e = env();
+    e.warm(0);
+    foreign_secret(&e, "build-buildkit", "theirs");
+    let mut c = e.claim(CI, "build", 0, json!({}));
+    c.metadata.annotations = Some(BTreeMap::from([(
+        claims::ANN_SECRET_UID.to_owned(),
+        "mine".to_owned(),
+    )]));
+    e.fake.put_claim(c);
+    e.binder.pass(&key()).await;
+    let st = e.fake.status(CI, "build");
+    assert_eq!(
+        (phase(&st), why(&st).as_str()),
+        (ClaimPhase::Pending, reason::SECRET_CONFLICT)
+    );
+    assert_eq!(secret_uid(&e, "build-buildkit").as_deref(), Some("theirs"));
+}
+
+/// A Secret whose uid could not be recorded on the claim is deleted at once:
+/// no later pass could replace it.
+#[tokio::test]
+async fn an_unrecorded_secret_is_deleted() {
+    let e = env();
+    e.warm(0);
+    e.claim(CI, "build", 0, json!({}));
+    e.fake
+        .w
+        .lock()
+        .unwrap()
+        .annotate_out
+        .push_back(Write::Unknown);
+    let next = e.binder.pass(&key()).await;
+    assert_eq!(phase(&e.fake.status(CI, "build")), ClaimPhase::Pending);
+    assert_eq!(secret_uid(&e, "build-buildkit"), None);
+    assert!(next.is_some());
+    e.binder.pass(&key()).await;
+    assert_eq!(phase(&e.fake.status(CI, "build")), ClaimPhase::Bound);
+}
+
+/// The front door records the pool's uid on a CI claim. A pool deleted and
+/// created again under the same name (another uid) does not serve it: the
+/// claim fails `PoolNotFound` once the grace has passed. The same pool binds.
+#[tokio::test]
+async fn a_claim_made_under_a_replaced_pool_fails() {
+    let mut e = env();
+    e.warm(0);
+    let req: CreateAllocationRequest = serde_json::from_value(json!({
+        "namespace": POOL_NS, "pool": POOL, "ttlSeconds": 600, "publicKey": *KEY
+    }))
+    .unwrap();
+    let claim = e.front.claim_for(&sa("alice"), &req).unwrap();
+    assert_eq!(
+        claims::recorded_uid(&claim, claims::ANN_POOL_UID),
+        e.pool.metadata.uid.as_deref()
+    );
+    let id = claim.metadata.name.clone().unwrap();
+    let owner = claim.spec.owner.clone().unwrap();
+    let ann = claim.metadata.annotations.clone();
+    let put = |e: &Env, name: &str, ago: i64| {
+        let mut c = e.claim(OWN, name, ago, json!({"owner": owner, "publicKey": *KEY}));
+        c.metadata.annotations.clone_from(&ann);
+        e.fake.put_claim(c);
+    };
+    // Same uid: binds.
+    put(&e, &id, 0);
+    e.binder.pass(&key()).await;
+    assert_eq!(phase(&e.fake.status(OWN, &id)), ClaimPhase::Bound);
+    // The pool is created again by someone else.
+    e.pool.metadata.uid = Some("9e0c6a4f-0000-4000-8000-000000000001".into());
+    e.pools
+        .apply_watcher_event(&watcher::Event::Apply(e.pool.clone()));
+    e.warm(1);
+    let young = new_alloc_id().unwrap().to_string();
+    let old = new_alloc_id().unwrap().to_string();
+    put(&e, &young, 0);
+    put(&e, &old, 40);
+    e.binder.pass(&key()).await;
+    assert!(
+        e.fake.claim(OWN, &young).unwrap().status.is_none(),
+        "young: waits for the store"
+    );
+    let s = e.fake.status(OWN, &old);
+    assert_eq!(
+        (phase(&s), why(&s).as_str()),
+        (ClaimPhase::Failed, reason::POOL_NOT_FOUND)
+    );
+    // A claim made before the uid was recorded is served as before.
+    let legacy = e.ci_claim(0, "sa:x/legacy");
+    e.binder.pass(&key()).await;
+    assert_eq!(phase(&e.fake.status(OWN, &legacy)), ClaimPhase::Bound);
+}
+
+/// An ending claim's Secret is deleted by the uid the claim recorded. A
+/// claim bound before the uid was recorded leaves its Secret alone (garbage
+/// collection removes it with the claim), and still ends.
+#[tokio::test]
+async fn an_ending_claim_deletes_only_its_recorded_secret() {
+    let e = env();
+    e.warm(0);
+    e.warm(1);
+    e.claim(CI, "a", 0, json!({}));
+    e.claim(CI, "b", 0, json!({}));
+    e.binder.pass(&key()).await;
+    let a_uid = secret_uid(&e, "a-buildkit").unwrap();
+    // `b` as a claim bound before the upgrade: no uid recorded.
+    let mut b = e.fake.claim(CI, "b").unwrap();
+    b.metadata.annotations = None;
+    e.fake.put_claim(b);
+    for n in ["a", "b"] {
+        let mut c = e.fake.claim(CI, n).unwrap();
+        c.status.as_mut().unwrap().expires_at = Some("2020-01-01T00:00:00Z".into());
+        e.fake.put_claim(c);
+    }
+    tidy_at(&e, OffsetDateTime::now_utc()).await;
+    assert_eq!(phase(&e.fake.status(CI, "a")), ClaimPhase::Expired);
+    assert_eq!(phase(&e.fake.status(CI, "b")), ClaimPhase::Expired);
+    assert_eq!(secret_uid(&e, "a-buildkit"), None);
+    assert!(secret_uid(&e, "b-buildkit").is_some());
+    let calls = e.fake.calls();
+    assert!(calls.contains(&format!("delete_secret a-buildkit {a_uid}")));
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("delete_secret b-buildkit"))
+    );
 }

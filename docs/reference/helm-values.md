@@ -220,7 +220,7 @@ Exposure through Gateway API (gateway.networking.k8s.io/v1), the default. The ch
 
 ## `claims`
 
-In-cluster BuildKitClaims, see docs/ci/in-cluster.md (BuildKitClaim). Every allocation is a claim: the claim CRD is always installed, and the API's claims live in the release namespace. List namespaces here to also serve the claims that pipelines create there. The controller then reads claims in every namespace (with watchNamespaces set, in these only), gets a Role for Secret get/create/delete in each of them, and refuses claims from any other namespace. Pools still admit claims with an access rule `claims: {namespaces: [...]}`. [] = API claims only. Never the release namespace: the API's claims live there, the leader trusts their owner and cache fields, and only cluster admins may create claims there.
+In-cluster BuildKitClaims, see docs/ci/in-cluster.md (BuildKitClaim). Every allocation is a claim: the claim CRD is always installed, and the API's claims live in the release namespace. List namespaces here to also serve the claims that pipelines create there. The controller then reads claims in every namespace (with watchNamespaces set, in these only), gets a Role for Secret create and delete (not get) and claim patch in each of them, and refuses claims from any other namespace. Pools still admit claims with an access rule `claims: {namespaces: [...]}`. [] = API claims only. Never the release namespace: the API's claims live there, the leader trusts their owner and cache fields, and only cluster admins may create claims there.
 
 | Key | Default | Type | Description | Validation |
 |---|---|---|---|---|

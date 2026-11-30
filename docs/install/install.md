@@ -154,7 +154,7 @@ The chart grants the same rights through a ClusterRole and ClusterRoleBinding, i
   - Events: create;
   - ConfigMaps: create, and patch on `<fullname>-ca-bundle`;
   - `buildkitclaims`: get, list, watch, create, delete and patch, and get, patch and update on `buildkitclaims/status`. Every API allocation is a claim in the release namespace.
-- For each namespace in `claims.namespaces`, a Role with get, create and delete on Secrets. It also covers `buildkitclaims` when `watchNamespaces` is set; with `watchNamespaces: []`, a ClusterRole grants get, list and watch on `buildkitclaims` and get, patch and update on their status. See [In-cluster claims](../ci/in-cluster.md).
+- For each namespace in `claims.namespaces`, a Role with create and delete on Secrets, without get, so the controller cannot read the Secrets there, and patch on `buildkitclaims`, to record on a claim the uid of the Secret it created. It also covers `buildkitclaims` when `watchNamespaces` is set; with `watchNamespaces: []`, a ClusterRole grants get, list and watch on `buildkitclaims` and get, patch and update on their status. See [In-cluster claims](../ci/in-cluster.md).
 
 ## Configuration
 
