@@ -437,9 +437,6 @@ metadata:
     app.kubernetes.io/version: "0.6.0"
     helm.sh/chart: buildkit-controller-0.6.0
 rules:
-  - apiGroups: [buildkit.smrt-devops.net]
-    resources: [buildkitclaims]
-    verbs: [patch]
   - apiGroups: [""]
     resources: [secrets]
     verbs: [create, delete]

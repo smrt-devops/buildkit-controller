@@ -290,11 +290,6 @@ const ANNOTATIONS: &[(&str, &str, &str)] = &[
         "The uid of the pool the API checked the caller against. A claim whose pool now has another uid (deleted and created again) fails with `PoolNotFound`.",
     ),
     (
-        claims::ANN_SECRET_UID,
-        "claims",
-        "The uid of the Secret the controller created for an in-cluster claim, the only Secret it deletes for the claim.",
-    ),
-    (
         claims::ANN_DELIVERED,
         "claims",
         "`true` once the API has answered with the bound allocation.",

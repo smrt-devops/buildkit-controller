@@ -368,9 +368,6 @@ rules:
     - get
     - patch
     - update
-  - apiGroups: [buildkit.smrt-devops.net]
-    resources: [buildkitclaims]
-    verbs: [patch]
   - apiGroups: [""]
     resources: [secrets]
     verbs: [create, delete]
@@ -405,9 +402,6 @@ rules:
     - get
     - patch
     - update
-  - apiGroups: [buildkit.smrt-devops.net]
-    resources: [buildkitclaims]
-    verbs: [patch]
   - apiGroups: [""]
     resources: [secrets]
     verbs: [create, delete]

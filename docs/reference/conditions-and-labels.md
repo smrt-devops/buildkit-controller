@@ -89,7 +89,6 @@ A claim carries one condition, `Bound`.
 | `buildkit.smrt-devops.net/created-at` | claims | When the API created the claim (RFC 3339 UTC with milliseconds). Allocation and queue durations count from it. |
 | `buildkit.smrt-devops.net/seen-at` | claims | When the API last answered the claim's caller. |
 | `buildkit.smrt-devops.net/pool-uid` | claims | The uid of the pool the API checked the caller against. A claim whose pool now has another uid (deleted and created again) fails with `PoolNotFound`. |
-| `buildkit.smrt-devops.net/secret-uid` | claims | The uid of the Secret the controller created for an in-cluster claim, the only Secret it deletes for the claim. |
 | `buildkit.smrt-devops.net/delivered` | claims | `true` once the API has answered with the bound allocation. |
 | `buildkit.smrt-devops.net/delivered-at` | claims | When the API answered with the bound allocation. Only claims that carry it can be released as idle. |
 | `buildkit.smrt-devops.net/edge-seen-at` | claims | When a replica last held an edge connection of the allocation, written while it holds one and once more after the last one closes. |

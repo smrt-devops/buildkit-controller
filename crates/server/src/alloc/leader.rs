@@ -461,11 +461,12 @@ async fn finish(
     let Some((ns, _, _)) = names(c) else {
         return false;
     };
-    // Only the Secret the claim recorded creating, by uid: the controller
-    // cannot read Secrets in claim namespaces. A claim bound before the uid
-    // was recorded leaves its Secret to garbage collection with the claim.
+    // Only the Secret the claim's status records creating, by uid: the
+    // controller cannot read Secrets in claim namespaces. A claim bound
+    // before status held the uid leaves its Secret to garbage collection with
+    // the claim.
     let secret = c.status.as_ref().and_then(|s| s.secret_name.as_deref());
-    if let (Some(secret), Some(suid)) = (secret, claims::recorded_uid(c, claims::ANN_SECRET_UID))
+    if let (Some(secret), Some(suid)) = (secret, claims::secret_uid(c))
         && !matches!(
             b.backend().delete_secret(ns, secret, suid).await,
             Write::Done | Write::Gone

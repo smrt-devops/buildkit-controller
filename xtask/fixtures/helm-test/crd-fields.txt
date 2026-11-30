@@ -31,6 +31,7 @@ buildkitclaims/status/observedGeneration
 buildkitclaims/status/phase
 buildkitclaims/status/pod
 buildkitclaims/status/secretName
+buildkitclaims/status/secretUid
 buildkitclaims/status/serverName
 buildkitpools/spec
 buildkitpools/spec/access

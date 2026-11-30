@@ -16,7 +16,7 @@ claims:
 The chart then grants the controller what it needs, and nothing more:
 
 - read and status write on `buildkitclaims` across namespaces. With `watchNamespaces` set, it gets these as a Role in each `claims.namespaces` namespace instead;
-- Secret `create` and `delete`, and `patch` on `buildkitclaims`, through a Role in each listed namespace only. The controller cannot read Secrets there: it records on each claim the uid of the Secret it created, and deletes only that Secret.
+- Secret `create` and `delete` through a Role in each listed namespace only. The controller cannot read Secrets there: it records the uid of the Secret it created in the claim's status (`status.secretUid`), and deletes only that Secret.
 
 A claim in a namespace that is not listed fails with reason `NamespaceNotServed`. With `watchNamespaces` set, a claim in an unlisted namespace is not seen at all and gets no status. The release namespace is refused: the API's own claims live there.
 
