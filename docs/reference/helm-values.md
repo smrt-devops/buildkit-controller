@@ -37,7 +37,7 @@ The controller image. The cache registry runs the same image.
 | Key | Default | Type | Description | Validation |
 |---|---|---|---|---|
 | `image.repository` | `ghcr.io/smrt-devops/buildkit-controller` | string | set a mirror here for an air-gapped install | min length 1 |
-| `image.tag` | `""` | string | defaults to .Chart.AppVersion; "0.5.0@sha256:&lt;digest>" pins the digest |  |
+| `image.tag` | `""` | string | defaults to .Chart.AppVersion; "0.6.0@sha256:&lt;digest>" pins the digest |  |
 | `image.pullPolicy` | `IfNotPresent` | enum | for the controller and registry pods | one of `Always`, `IfNotPresent`, `Never` |
 
 ## `autoscaling`

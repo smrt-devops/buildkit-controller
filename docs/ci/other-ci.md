@@ -13,7 +13,7 @@ The script needs `curl` 7.55 or later, `jq`, `openssl` and the `docker` CLI with
 
 ```sh
 curl -fsSLo buildkit-allocate.sh \
-  https://raw.githubusercontent.com/smrt-devops/buildkit-controller/v0.5.0/docs/ci/buildkit-allocate.sh
+  https://raw.githubusercontent.com/smrt-devops/buildkit-controller/v0.6.0/docs/ci/buildkit-allocate.sh
 ```
 
 Then run your build as its command:

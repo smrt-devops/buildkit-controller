@@ -20,7 +20,7 @@ You need Kubernetes 1.30 or later with a CNI that enforces NetworkPolicy, Helm 3
 ```sh
 kubectl create namespace ci
 kubectl label namespace ci pod-security.kubernetes.io/enforce=privileged
-helm install bk oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.5.0 \
+helm install bk oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.6.0 \
   -n buildkit-system --create-namespace \
   --set edge.serverName=bk.example.com \
   --set-json 'gateway.api.parentRefs=[{"name":"bk","namespace":"gateway-system","sectionName":"api"}]' \
@@ -32,7 +32,7 @@ helm install bk oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0
 Then create a pool and add the Action to a workflow:
 
 ```yaml
-- uses: smrt-devops/buildkit-controller/action@v0.5.0
+- uses: smrt-devops/buildkit-controller/action@v0.6.0
   with:
     url: https://bk.example.com
     pools: ci/amd64

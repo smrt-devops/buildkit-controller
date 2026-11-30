@@ -4,6 +4,10 @@ All notable changes are listed here, newest first.
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.6.0
+
 ### Security
 
 - The leader no longer creates workers for a pool in the controller's own namespace. Its pool watch now leaves that namespace out, as the shared pool store already did, so a pool written there cannot mount the CA Secret.
