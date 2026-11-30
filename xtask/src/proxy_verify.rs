@@ -603,6 +603,27 @@ fn run(env: &Cluster, work: &Path) -> Result<()> {
         NS,
         "--timeout=300s",
     ])?;
+    // The old replica drains for seconds after the rollout, longer on a loaded
+    // cluster, and `kubectl logs deploy/...` reads the pod Ready the longest:
+    // the old one. Wait until it is gone, so the logs and the route are the
+    // new replica's.
+    until(
+        "one controller replica after the upgrade",
+        Duration::from_mins(2),
+        || {
+            let pods = env.kubectl(&[
+                "get",
+                "pods",
+                "-n",
+                NS,
+                "-l",
+                "app.kubernetes.io/name=buildkit-controller",
+                "-o",
+                "name",
+            ])?;
+            Ok((pods.lines().count() == 1).then_some(()))
+        },
+    )?;
     until(
         "passthrough route serves the new replica",
         Duration::from_mins(2),
