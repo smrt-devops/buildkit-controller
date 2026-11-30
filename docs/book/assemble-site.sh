@@ -29,7 +29,7 @@ set -euo pipefail
 # candidate whose final release is in the input is dropped. Tags that are not
 # vMAJOR.MINOR.PATCH[-pre] are dropped.
 version_order() {
-  local tags tag core pre a b c final
+  local tags tag pre a b c final
   tags=$(cat)
   while read -r tag; do
     [[ $tag =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]] || continue
