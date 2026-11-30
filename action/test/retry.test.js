@@ -339,3 +339,14 @@ test('a release counts 404 as released', async () => {
   await L.releaseAllocation({ api: s.url.replace('/v1/allocations', ''), id: 'abc', getToken: async () => 't' });
   s.close();
 });
+
+test('a certificate verification error is permanent: no retry, with a hint', async () => {
+  const h = harness();
+  const e = Object.assign(new Error('unable to get local issuer certificate'), { code: 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY' });
+  const err = L.certError(e);
+  assert.equal(err.code, 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY');
+  assert.match(err.message, /ca-cert.*NODE_EXTRA_CA_CERTS/);
+  assert.equal(L.certError(Object.assign(new Error('x'), { code: 'ECONNRESET' })), undefined);
+  assert.equal(L.certError(Object.assign(new Error('x'), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' })).code, 'ERR_TLS_CERT_ALTNAME_INVALID');
+  assert.equal(h.waits.length, 0);
+});
