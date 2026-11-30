@@ -39,6 +39,7 @@ use crate::runtime::hooks::LeaderWork;
 use crate::runtime::leader::BoxFut;
 use crate::runtime::metrics::Metrics;
 use crate::runtime::stores::{ClaimEvent, NamespaceReport, PodEvent, Unlisted, pool_watch};
+use crate::telemetry::joined;
 
 /// `(namespace, name)` of a pool.
 pub type PoolKey = (String, String);
@@ -425,7 +426,13 @@ async fn pass_once(term: &Term, key: &PoolKey) -> Option<Duration> {
         let ca = lock(&term.ca).clone();
         let pods = term.ctx.pods().state();
         let claims = term.ctx.claims_unlisted().listed(term.ctx.claims().state());
-        let waiting = waiting(&claims, &pods, &term.served, key, &pool.uid().unwrap_or_default());
+        let waiting = waiting(
+            &claims,
+            &pods,
+            &term.served,
+            key,
+            &pool.uid().unwrap_or_default(),
+        );
         // Boxed: the pass future (pod spawns and Secret writes) is too large for the stack.
         let out = Box::pin(pass::run(
             &term.ops,
@@ -446,8 +453,7 @@ async fn pass_once(term: &Term, key: &PoolKey) -> Option<Duration> {
             .filter_map(|p| WorkerPod::from_pod(p, &key.0, &key.1, &pool.uid().unwrap_or_default()))
             .collect();
         let counts = PodCounts::of(&workers);
-        term.metrics
-            .set_max(&key.0, &key.1, pool.spec.scaling.max);
+        term.metrics.set_max(&key.0, &key.1, pool.spec.scaling.max);
         let elapsed = started.elapsed();
         term.metrics.pass(
             &key.0,
@@ -458,13 +464,7 @@ async fn pass_once(term: &Term, key: &PoolKey) -> Option<Duration> {
             elapsed.as_secs_f64(),
         );
         let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-        if out.report.errors.is_empty() && out.report.trace.is_empty() {
-            debug!(duration_ms, requeue_s = ?out.requeue.map(|d| d.as_secs_f64()), "pass");
-        } else if out.report.errors.is_empty() {
-            info!(duration_ms, actions = ?out.report.trace, requeue_s = ?out.requeue.map(|d| d.as_secs_f64()), "pass");
-        } else {
-            warn!(duration_ms, errors = ?out.report.errors, actions = ?out.report.trace, "pass failed");
-        }
+        log_pass(duration_ms, &out);
         out.requeue
     }
     .instrument(span)
@@ -535,11 +535,11 @@ async fn ca_pass_once(term: &Term) -> Option<Duration> {
     term.metrics.record_ca(&report);
     if report.errors.is_empty() {
         if !report.trace.is_empty() {
-            info!(actions = ?report.trace, "CA pass");
+            info!(actions = %joined(&report.trace), "CA pass");
         }
         REAPPLY_AFTER.try_into().ok()
     } else {
-        warn!(errors = ?report.errors, actions = ?report.trace, "CA pass failed");
+        warn!(errors = %joined(&report.errors), actions = %joined(&report.trace), "CA pass failed");
         Some(Duration::from_secs(10))
     }
 }
@@ -766,5 +766,101 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan_config(&tcp).endpoint, "tcp://bk.example.com:8444");
+    }
+}
+
+/// A requeue past this is a far-future deadline (the CA expiry warning is years
+/// away), not a timer anyone waits on, so the pass line leaves it out.
+const REQUEUE_LOG_MAX: Duration = Duration::from_hours(720);
+
+/// One line per pass: quiet when nothing happened, `info` when it acted, `warn` on errors.
+/// Every field is a plain string or number.
+fn log_pass(duration_ms: u64, out: &pass::Outcome) {
+    let requeue_ms = out
+        .requeue
+        .filter(|d| *d <= REQUEUE_LOG_MAX)
+        .and_then(|d| u64::try_from(d.as_millis()).ok());
+    let actions = joined(&out.report.trace);
+    if out.report.errors.is_empty() && out.report.trace.is_empty() {
+        debug!(duration_ms, requeue_ms, "pass");
+    } else if out.report.errors.is_empty() {
+        info!(duration_ms, %actions, requeue_ms, "pass");
+    } else {
+        let errors = joined(&out.report.errors);
+        warn!(duration_ms, %errors, %actions, "pass failed");
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::reconcile::exec::Report;
+    use crate::telemetry::logs::JsonWithReplica;
+
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self {
+            self.clone()
+        }
+    }
+
+    fn line(out: &pass::Outcome) -> serde_json::Value {
+        let buf = Buf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .fmt_fields(tracing_subscriber::fmt::format::JsonFields::new())
+            .event_format(JsonWithReplica::new("r0"))
+            .with_writer(buf.clone())
+            .finish();
+        tracing::subscriber::with_default(sub, || log_pass(12, out));
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        serde_json::from_str(text.trim()).unwrap()
+    }
+
+    fn outcome(requeue: Option<Duration>, errors: &[&str]) -> pass::Outcome {
+        pass::Outcome {
+            report: Report {
+                trace: ["apply_sa", "create:default-0"].map(String::from).to_vec(),
+                errors: errors.iter().map(|e| (*e).to_owned()).collect(),
+                ..Report::default()
+            },
+            requeue,
+        }
+    }
+
+    #[test]
+    fn the_pass_line_carries_plain_values() {
+        let v = line(&outcome(Some(Duration::from_millis(1500)), &[]));
+        assert_eq!(v["actions"], "apply_sa, create:default-0");
+        assert_eq!(v["requeue_ms"], 1500);
+        assert_eq!(v["duration_ms"], 12);
+    }
+
+    #[test]
+    fn a_far_future_requeue_is_not_logged() {
+        let v = line(&outcome(Some(Duration::from_secs(599_615_999)), &[]));
+        assert!(v.get("requeue_ms").is_none(), "{v}");
+    }
+
+    #[test]
+    fn a_failed_pass_joins_its_errors() {
+        let v = line(&outcome(None, &["a", "b"]));
+        assert_eq!(v["errors"], "a, b");
+        assert_eq!(v["actions"], "apply_sa, create:default-0");
     }
 }
