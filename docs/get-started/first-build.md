@@ -1,6 +1,6 @@
 # First build on a real cluster
 
-This page is the shortest path from a Kubernetes cluster to a GitHub Actions job that builds on a worker from the controller. It installs release 0.6.0 behind a Gateway API Gateway, creates one pool for one repository, and runs one build.
+This page is the shortest path from a Kubernetes cluster to a GitHub Actions job that builds on a worker from the controller. It installs release 0.7.0 behind a Gateway API Gateway, creates one pool for one repository, and runs one build.
 
 You need:
 
@@ -19,7 +19,7 @@ Create the namespace for the pool first. The chart creates the controller's Role
 ```sh
 kubectl create namespace ci
 kubectl label namespace ci pod-security.kubernetes.io/enforce=privileged
-helm install bk oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.6.0 \
+helm install bk oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.7.0 \
   -n buildkit-system --create-namespace \
   --set edge.serverName=bk.example.com \
   --set-json 'gateway.api.parentRefs=[{"name":"bk","namespace":"gateway-system","sectionName":"api"}]' \
@@ -89,7 +89,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
-      - uses: smrt-devops/buildkit-controller/action@v0.6.0
+      - uses: smrt-devops/buildkit-controller/action@v0.7.0
         with:
           url: https://bk.example.com
           pools: ci/amd64

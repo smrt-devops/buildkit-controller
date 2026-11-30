@@ -4,6 +4,10 @@ All notable changes are listed here, newest first.
 
 ## Unreleased
 
+Nothing yet.
+
+## 0.7.0
+
 ### Security
 
 - The controller no longer has `get` on Secrets in `claims.namespaces`. The Role there grants `create` and `delete` only. Each claim records the uid of the Secret the controller created for it in the new `status.secretUid`, and the controller deletes only that Secret, by uid. A Secret of the claim's name that it did not create is never deleted: the claim waits `SecretConflict` for up to 30 s, then fails. A tenant can write annotations on its claim, so none is trusted for a delete. The CRD gains a status field, so apply the CRDs on upgrade as usual. With an older CRD the controller deletes no claim Secrets, and they go with their claims. A claim bound by 0.6.0 has no recorded uid and is treated the same way.

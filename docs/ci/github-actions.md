@@ -24,7 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - id: bk
-        uses: smrt-devops/buildkit-controller/action@v0.6.0
+        uses: smrt-devops/buildkit-controller/action@v0.7.0
         with:
           url: https://bk.example.com
           pools: ci/amd64
@@ -37,7 +37,7 @@ This workflow trusts only the runner's public certificate roots. That works when
 
 The Action selects its builder with `docker buildx use`, so later `docker buildx` steps in the job build on the workers without a `--builder` flag. Leave `cache-args` unquoted, so that the shell splits it into one word per flag.
 
-Pin the Action to a release tag such as `@v0.6.0`, or to a commit SHA. The `@v0` tag moves to each new 0.x release, so a workflow pinned to it changes without a commit. Actions before 0.4.0 cannot use a tunnel endpoint: `buildx create` refuses the path. Upgrade the Action before you remove `edge.endpoint` from an install that clients already use.
+Pin the Action to a release tag such as `@v0.7.0`, or to a commit SHA. The `@v0` tag moves to each new 0.x release, so a workflow pinned to it changes without a commit. Actions before 0.4.0 cannot use a tunnel endpoint: `buildx create` refuses the path. Upgrade the Action before you remove `edge.endpoint` from an install that clients already use.
 
 ## What the Action does
 
@@ -65,7 +65,7 @@ List one pool per platform, and the Action adds each pool's worker to the same b
 
 ```yaml
 - id: bk
-  uses: smrt-devops/buildkit-controller/action@v0.6.0
+  uses: smrt-devops/buildkit-controller/action@v0.7.0
   with:
     url: https://bk.example.com
     pools: |
@@ -126,7 +126,7 @@ With `docker/build-push-action`:
 
 ```yaml
 - id: bk
-  uses: smrt-devops/buildkit-controller/action@v0.6.0
+  uses: smrt-devops/buildkit-controller/action@v0.7.0
   with:
     url: https://bk.example.com
     pools: ci/amd64

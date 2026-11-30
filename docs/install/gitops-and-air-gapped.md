@@ -20,7 +20,7 @@ Two features render only when Helm's capabilities list the API they need:
 An offline render does not see the cluster's APIs, so it drops both without an error. `helm install` and `helm upgrade` print a warning for the Envoy case; a render does not. Pass the API versions yourself:
 
 ```sh
-helm template bk oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.6.0 \
+helm template bk oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.7.0 \
   -n buildkit-system -f values.yaml --kube-version 1.30.0 \
   --api-versions gateway.envoyproxy.io/v1alpha1/BackendTrafficPolicy \
   --api-versions monitoring.coreos.com/v1
@@ -51,7 +51,7 @@ An air-gapped cluster needs local copies of the chart and of two images. The con
 Copy the multi-platform images with a tool that keeps the index and its digest, such as `crane copy` or `skopeo copy --all`:
 
 ```sh
-crane copy ghcr.io/smrt-devops/buildkit-controller:0.6.0 registry.internal/buildkit-controller:0.6.0
+crane copy ghcr.io/smrt-devops/buildkit-controller:0.7.0 registry.internal/buildkit-controller:0.7.0
 crane copy moby/buildkit:v0.34.0-rootless registry.internal/moby/buildkit:v0.34.0-rootless
 ```
 
@@ -60,7 +60,7 @@ A copy that keeps the digest lets you pin the digest from the release notes, whi
 ```yaml
 image:
   repository: registry.internal/buildkit-controller
-  tag: 0.6.0@sha256:<digest from the release notes>
+  tag: 0.7.0@sha256:<digest from the release notes>
 imagePullSecrets: [{name: registry-internal}]   # controller and registry pods
 ```
 
@@ -83,9 +83,9 @@ Builds pull their base images through buildkitd. Point buildkitd at your mirror 
 Copy the OCI chart into your registry and install from there:
 
 ```sh
-helm pull oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.6.0
-helm push buildkit-controller-0.6.0.tgz oci://registry.internal/charts
-helm install bk oci://registry.internal/charts/buildkit-controller --version 0.6.0 \
+helm pull oci://ghcr.io/smrt-devops/charts/buildkit-controller --version 0.7.0
+helm push buildkit-controller-0.7.0.tgz oci://registry.internal/charts
+helm install bk oci://registry.internal/charts/buildkit-controller --version 0.7.0 \
   -n buildkit-system --create-namespace -f values.yaml
 ```
 
@@ -100,7 +100,7 @@ The controller fetches each issuer's discovery document and keys over HTTPS. For
 On GitHub Enterprise Server without access to GitHub.com, mirror the `smrt-devops/buildkit-controller` repository to your instance and use the Action from there, at the same tag:
 
 ```yaml
-- uses: <your-org>/buildkit-controller/action@v0.6.0
+- uses: <your-org>/buildkit-controller/action@v0.7.0
 ```
 
 The repository holds the Action's built code in `action/dist`, so the mirror needs no build step. See [GitHub Actions](../ci/github-actions.md).
