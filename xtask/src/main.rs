@@ -301,11 +301,15 @@ pub(crate) fn yaml_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(v)
 }
 
+/// The namespaces the examples name, which crd-verify creates. They are on the
+/// shared `kind-all` cluster too, so no other suite may own one of them.
+pub(crate) const EXAMPLE_NAMESPACES: [&str; 2] = ["ci", "apps"];
+
 /// Server-side dry run of the files the README tells users to apply
 /// (`examples/pool-*.yaml`, `claim-pod.yaml`), as CI's examples job does.
 /// Returns the count that passed and the failures.
 fn examples_dry_run(cluster: &kube::Cluster, root: &Path) -> Result<(usize, Vec<String>)> {
-    for ns in ["ci", "apps"] {
+    for ns in EXAMPLE_NAMESPACES {
         cluster.namespace(ns)?;
     }
     let (mut passed, mut failed) = (0usize, Vec::new());
@@ -472,6 +476,17 @@ fn kind_cluster(base: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// crd-verify and e2e share the `kind-all` cluster, where a namespace one
+    /// creates makes the other's `kubectl create namespace` fail.
+    #[test]
+    fn crd_verify_namespaces_are_not_e2e_s() {
+        assert!(
+            !EXAMPLE_NAMESPACES.contains(&e2e::POOL_NS),
+            "e2e owns namespace {}",
+            e2e::POOL_NS
+        );
+    }
 
     #[test]
     fn root_prefers_the_runtime_manifest_dir() {
