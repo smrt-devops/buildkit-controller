@@ -68,10 +68,10 @@ A cache key (the Action's `cache-key`, the script's `CACHE_KEY`, the API's `cach
 
 | Limit | Default | Set by | What happens over it |
 |---|---|---|---|
-| Whole store | 40Gi | Chart `cache.maxSize` | Garbage collection evicts the oldest manifests. |
+| Whole store | 40Gi | Chart `cache.maxSize` | Garbage collection evicts branch caches first, oldest first, then the oldest shared caches. |
 | One pool's caches | 10Gi | Pool `spec.workers.cache.maxSize`, else chart `cache.poolMaxSize` | Garbage collection evicts that pool's least recently used caches first. |
 | One blob (layer) | 5Gi | Chart `cache.maxBlobSize` | `413 SIZE_INVALID` from the registry. |
-| Uploads in progress | 10Gi together, a quarter of it for one worker | Chart `cache.maxUploadSize` | `429 TOOMANYREQUESTS` from the registry. |
+| Uploads in progress | 10Gi together, half of it for one pool, a quarter for one worker | Chart `cache.maxUploadSize` | `429 TOOMANYREQUESTS` from the registry. |
 | Store plus uploads between collections | `maxSize` + `maxUploadSize` | Chart | `429 TOOMANYREQUESTS` until the next collection. |
 | One manifest | 4 MiB | Fixed | `413 SIZE_INVALID` from the registry. |
 

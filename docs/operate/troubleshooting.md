@@ -186,7 +186,7 @@ Once the registry has been ready, it stays ready. During an outage after start t
 
 ### When the cache is full
 
-The registry answers `429 TOOMANYREQUESTS` when a push would take stored and uploading bytes past `cache.maxSize` plus `cache.maxUploadSize`, until the next garbage collection (every `cache.gcInterval`, 10 minutes). It also answers `429` when uploads in progress reach `cache.maxUploadSize` (a quarter of it for one worker), and, with `Retry-After: 1`, when too many manifest pushes or store part uploads run at once. The export is skipped and the build goes on. If it lasts, raise `cache.maxSize` and the volume with it (see [Capacity and scaling](capacity.md#cache-registry)).
+The registry answers `429 TOOMANYREQUESTS` when a push would take stored and uploading bytes past `cache.maxSize` plus `cache.maxUploadSize`, until the next garbage collection (every `cache.gcInterval`, 10 minutes). It also answers `429` when uploads in progress reach `cache.maxUploadSize` (half of it for one pool, a quarter for one worker), and, with `Retry-After: 1`, when too many manifest pushes or store part uploads run at once. The export is skipped and the build goes on. If it lasts, raise `cache.maxSize` and the volume with it (see [Capacity and scaling](capacity.md#cache-registry)).
 
 ### When the cache pod restarts
 
