@@ -49,11 +49,11 @@ A claim carries one condition, `Bound`.
 | `Allocated` | Bound to a worker. |
 | `Queued` | Waiting in the pool's queue. |
 | `QueueTimeout` | Still `Pending` at its queue timeout. |
-| `PoolNotFound` | The pool is missing or its access rules do not admit the caller. |
+| `PoolNotFound` | The pool is missing, was created again since the claim, or its access rules do not admit the caller. |
 | `PoolNotReady` | The pool's `Ready` condition is not True. |
 | `CAUnavailable` | No valid CA is loaded. |
 | `InvalidRequest` | A TTL, key or cache choice the pool does not allow. |
-| `SecretConflict` | The Secret name is taken by an object the claim does not control. |
+| `SecretConflict` | The Secret name is taken by one the claim did not create. |
 | `SecretRejected` | The API server refused the Secret for good. |
 | `NamespaceNotServed` | The claim's namespace is not in `claims.namespaces`. |
 | `WorkerLost` | The worker pod went away before expiry. |
@@ -88,6 +88,7 @@ A claim carries one condition, `Bound`.
 | `buildkit.smrt-devops.net/branch-scope` | worker pods, claims | The branch cache scope id of an untrusted allocation, which it may pull and push. |
 | `buildkit.smrt-devops.net/created-at` | claims | When the API created the claim (RFC 3339 UTC with milliseconds). Allocation and queue durations count from it. |
 | `buildkit.smrt-devops.net/seen-at` | claims | When the API last answered the claim's caller. |
+| `buildkit.smrt-devops.net/pool-uid` | claims | The uid of the pool the API checked the caller against. A claim whose pool now has another uid (deleted and created again) fails with `PoolNotFound`. |
 | `buildkit.smrt-devops.net/delivered` | claims | `true` once the API has answered with the bound allocation. |
 | `buildkit.smrt-devops.net/delivered-at` | claims | When the API answered with the bound allocation. Only claims that carry it can be released as idle. |
 | `buildkit.smrt-devops.net/edge-seen-at` | claims | When a replica last held an edge connection of the allocation, written while it holds one and once more after the last one closes. |

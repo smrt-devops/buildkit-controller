@@ -92,11 +92,9 @@ pub trait Backend: Send + Sync + 'static {
         resource_version: &str,
         status: &BuildKitClaimStatus,
     ) -> BoxFuture<'static, Write>;
-    /// `GET` a Secret; `Ok(None)` on 404.
-    fn get_secret(&self, ns: &str, name: &str)
-    -> BoxFuture<'static, Result<Option<Secret>, Write>>;
-    /// `POST` a Secret.
-    fn create_secret(&self, secret: Secret) -> BoxFuture<'static, Write>;
+    /// `POST` a Secret; `Ok` holds the uid of the Secret created. There is no
+    /// `GET`: the controller may not read Secrets in claim namespaces.
+    fn create_secret(&self, secret: Secret) -> BoxFuture<'static, Result<String, Write>>;
     /// `DELETE` a Secret with a uid precondition.
     fn delete_secret(&self, ns: &str, name: &str, uid: &str) -> BoxFuture<'static, Write>;
 }
@@ -295,19 +293,14 @@ impl Backend for KubeBackend {
         })
     }
 
-    fn get_secret(
-        &self,
-        ns: &str,
-        name: &str,
-    ) -> BoxFuture<'static, Result<Option<Secret>, Write>> {
-        let (api, name, t) = (self.api::<Secret>(ns), name.to_owned(), self.timeout);
-        Box::pin(async move { done(t, api.get_opt(&name)).await })
-    }
-
-    fn create_secret(&self, secret: Secret) -> BoxFuture<'static, Write> {
+    fn create_secret(&self, secret: Secret) -> BoxFuture<'static, Result<String, Write>> {
         let ns = secret.metadata.namespace.clone().unwrap_or_default();
         let (api, t) = (self.api::<Secret>(&ns), self.timeout);
-        Box::pin(async move { written(done(t, api.create(&PostParams::default(), &secret)).await) })
+        Box::pin(async move {
+            let s = done(t, api.create(&PostParams::default(), &secret)).await?;
+            // A created object always has a uid; without one the outcome is unclear.
+            s.metadata.uid.ok_or(Write::Unknown)
+        })
     }
 
     fn delete_secret(&self, ns: &str, name: &str, uid: &str) -> BoxFuture<'static, Write> {
@@ -320,11 +313,12 @@ impl Backend for KubeBackend {
 /// Status fields a write may leave unset. A merge patch keeps a field it
 /// does not name, so each unset one is sent as `null`: an ended claim no
 /// longer names its deleted Secret.
-const CLEARABLE: [&str; 9] = [
+const CLEARABLE: [&str; 10] = [
     "allocationId",
     "endpoint",
     "serverName",
     "secretName",
+    "secretUid",
     "pod",
     "certificate",
     "expiresAt",
@@ -383,9 +377,10 @@ mod tests {
         };
         let p = status_patch("7", &ended);
         assert_eq!(p["status"].get("secretName"), Some(&json!(null)));
+        assert_eq!(p["status"].get("secretUid"), Some(&json!(null)));
         let full: BuildKitClaimStatus = serde_json::from_value(json!({
             "phase": "Bound", "allocationId": "a", "endpoint": "e", "serverName": "s",
-            "secretName": "x", "pod": "p", "certificate": "c", "expiresAt": "t",
+            "secretName": "x", "secretUid": "u", "pod": "p", "certificate": "c", "expiresAt": "t",
             "cache": {"key": "k"},
             "observedGeneration": 1, "conditions": []
         }))

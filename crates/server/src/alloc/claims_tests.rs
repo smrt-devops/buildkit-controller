@@ -218,7 +218,7 @@ fn deadlines_grace_and_expiry() {
 #[test]
 fn a_bound_claim_is_lost_when_its_worker_goes() {
     let mut c = claim("ci", "build", "u1", "2026-10-21T12:00:00Z");
-    c.status = Some(bound_status(&c, &binding("a1"), true));
+    c.status = Some(bound_status(&c, &binding("a1"), Some("s1")));
     let at = |secs: u64| OffsetDateTime::now_utc() + LOST_GRACE + Duration::from_secs(secs);
     let live = pod("default-0", Some(("ci/build", "u1")), "a1");
     assert!(!lost(&c, [&live], at(1)), "the worker is running");
@@ -275,7 +275,7 @@ fn finished_ci_claims_are_collected_after_ten_minutes() {
 fn strays_are_pods_whose_claim_is_gone_ended_or_bound_elsewhere() {
     let id = new_alloc_id().unwrap().to_string();
     let mut bound = claim(OWN, &id, "u1", "2026-10-21T12:00:00Z");
-    bound.status = Some(bound_status(&bound, &binding(&id), false));
+    bound.status = Some(bound_status(&bound, &binding(&id), None));
     let mut pending = claim("ci", "p", "u2", "2026-10-21T12:00:00Z");
     pending.status = None;
     let pending_id = alloc_id(&pending, OWN).unwrap().to_string();
@@ -361,14 +361,15 @@ fn finished_claims_answer_with_their_api_error() {
 #[test]
 fn statuses_and_the_secret() {
     let c = claim("ci", "build", "u1", "2026-10-21T12:00:00Z");
-    let b = bound_status(&c, &binding("a1"), true);
+    let b = bound_status(&c, &binding("a1"), Some("s1"));
     assert_eq!(b.phase, Some(ClaimPhase::Bound));
     assert_eq!(b.secret_name.as_deref(), Some("build-buildkit"));
+    assert_eq!(b.secret_uid.as_deref(), Some("s1"));
     assert_eq!(
         (b.pod.as_deref(), b.certificate.as_deref()),
         (Some("default-0"), Some("CERT"))
     );
-    assert_eq!(bound_status(&c, &binding("a1"), false).secret_name, None);
+    assert_eq!(bound_status(&c, &binding("a1"), None).secret_name, None);
     let p = unbound_status(&c, ClaimPhase::Pending, reason::QUEUED, "waiting");
     assert_eq!(
         (p.phase, p.conditions[0].status.as_str()),
@@ -381,7 +382,14 @@ fn statuses_and_the_secret() {
         keys,
         ["ca.crt", "endpoint", "server-name", "tls.crt", "tls.key"]
     );
-    assert!(controlled_by(&s, "u1") && !controlled_by(&s, "u2"));
+    let owners = s.metadata.owner_references.as_deref().unwrap();
+    assert_eq!(
+        owners
+            .iter()
+            .map(|o| (o.uid.as_str(), o.controller))
+            .collect::<Vec<_>>(),
+        [("u1", Some(true))]
+    );
     let no_ca = secret(&c, &binding("a1"), "KEY", None).unwrap();
     assert!(!no_ca.data.unwrap().contains_key("ca.crt"));
 }
@@ -402,7 +410,7 @@ fn pre_claim_pods_of_ended_claims_are_strays() {
         p
     };
     let mut live = claim("ci", "live", "u1", "2026-10-21T12:00:00Z");
-    live.status = Some(bound_status(&live, &binding("aaaa"), true));
+    live.status = Some(bound_status(&live, &binding("aaaa"), Some("s1")));
     let ended = with_phase(
         claim("ci", "ended", "u2", "2026-10-21T12:00:00Z"),
         ClaimPhase::Expired,

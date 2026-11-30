@@ -192,6 +192,10 @@ pub struct BuildKitClaimStatus {
     /// Unset for a claim with `spec.publicKey`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_name: Option<String>,
+    /// The uid of that Secret: the controller created it, and it is the only Secret the
+    /// controller deletes for the claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_uid: Option<String>,
     /// The worker pod the claim is bound to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod: Option<String>,
@@ -288,11 +292,13 @@ mod tests {
         let s = BuildKitClaimStatus {
             phase: Some(ClaimPhase::Bound),
             secret_name: Some("x-buildkit".into()),
+            secret_uid: Some("u1".into()),
             ..Default::default()
         };
         let v = serde_json::to_value(&s).unwrap_or_default();
         assert_eq!(v["phase"], "Bound");
         assert_eq!(v["secretName"], "x-buildkit");
+        assert_eq!(v["secretUid"], "u1");
         assert!(ClaimPhase::Failed.is_terminal() && !ClaimPhase::Pending.is_terminal());
     }
 }

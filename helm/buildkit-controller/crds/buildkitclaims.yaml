@@ -258,6 +258,12 @@ spec:
                   Unset for a claim with `spec.publicKey`.
                 nullable: true
                 type: string
+              secretUid:
+                description: |-
+                  The uid of that Secret: the controller created it, and it is the only Secret the
+                  controller deletes for the claim.
+                nullable: true
+                type: string
               serverName:
                 description: TLS server name of the edge.
                 nullable: true

@@ -117,6 +117,6 @@ The controller cannot enforce these. Each one is a setting or a policy outside i
 - Label each pool namespace `pod-security.kubernetes.io/enforce=privileged`, give each pool its own namespace, and run nothing else there.
 - Open only the egress builds need. `spec.network.egress.allowCIDRs` and `allowHosts` re-open ranges and names. List the cluster's pod, service and node ranges in `workerNetwork.clusterCIDRs` so no pool can open them, and add any other metadata address your cloud uses to `workerNetwork.extraDeniedCIDRs`.
 - Keep the ops port (8080, `metrics.port`) off the internet. It serves `/metrics`, `/healthz` and `/readyz` with no authentication. Restrict it with a NetworkPolicy and never route it through a gateway.
-- Keep `claims.namespaces` short. Each listed namespace gives the controller `get`, `create` and `delete` on every Secret in it.
+- Keep `claims.namespaces` short. Each listed namespace gives the controller `create` and `delete` on every Secret in it. It cannot read them, and it deletes only the Secrets it created for claims, by uid.
 - Apply the chart's CRDs before every upgrade. From this release on, `helm upgrade` refuses a CRD older than 0.4.0 (the 0.5.0 chart only refuses one older than 0.2.0), but the API server silently drops fields an older CRD lacks, and a dropped `exclude` would widen an access rule ([Upgrade](../install/upgrade.md)).
 - Trust the API certificate correctly in clients. Pass a CA only when the API certificate is not publicly trusted, and never turn verification off.

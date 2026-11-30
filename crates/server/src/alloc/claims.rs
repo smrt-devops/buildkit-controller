@@ -57,6 +57,15 @@ pub const ANN_DELIVERED_AT: &str = "buildkit.smrt-devops.net/delivered-at";
 pub const ANN_EDGE_SEEN_AT: &str = "buildkit.smrt-devops.net/edge-seen-at";
 /// Claim annotation `true` once the API has answered with the bound allocation.
 pub const ANN_DELIVERED: &str = "buildkit.smrt-devops.net/delivered";
+/// Claim annotation: uid of the pool the front door checked the caller's
+/// access against. A claim whose pool now has another uid was made under a
+/// pool since deleted, and fails as `PoolNotFound`. Whoever can write the
+/// claim can set it, which only makes that claim fail.
+pub const ANN_POOL_UID: &str = "buildkit.smrt-devops.net/pool-uid";
+/// How long a claim waits for a Secret of its name that it did not create to
+/// go before it fails as `SecretConflict`. Such a Secret is most often one of
+/// an earlier claim of the same name, which garbage collection removes.
+pub const SECRET_GRACE: Duration = Duration::from_secs(30);
 
 /// Condition reasons a claim can carry.
 pub mod reason {
@@ -179,6 +188,39 @@ pub fn phase(c: &BuildKitClaim) -> ClaimPhase {
 #[must_use]
 pub fn reason(c: &BuildKitClaim) -> Option<&str> {
     bound_condition(c).map(|x| x.reason.as_str())
+}
+
+/// Since when status has carried condition reason `why`, if it does.
+#[must_use]
+pub fn reason_since(c: &BuildKitClaim, why: &str) -> Option<OffsetDateTime> {
+    bound_condition(c)
+        .filter(|x| x.reason == why)
+        .and_then(|x| {
+            OffsetDateTime::from_unix_timestamp(x.last_transition_time.0.as_second()).ok()
+        })
+}
+
+/// The uid of the Secret the controller created for the claim, as its status
+/// records it. A claim bound before status held it records none.
+#[must_use]
+pub fn secret_uid(c: &BuildKitClaim) -> Option<&str> {
+    c.status
+        .as_ref()?
+        .secret_uid
+        .as_deref()
+        .filter(|u| !u.is_empty())
+}
+
+/// The uid a claim records under annotation `key` ([`ANN_POOL_UID`]). A
+/// claim made before the front door wrote the annotation records none.
+#[must_use]
+pub fn recorded_uid<'a>(c: &'a BuildKitClaim, key: &str) -> Option<&'a str> {
+    c.metadata
+        .annotations
+        .as_ref()?
+        .get(key)
+        .map(String::as_str)
+        .filter(|u| !u.is_empty())
 }
 
 fn bound_condition(c: &BuildKitClaim) -> Option<&Condition> {
@@ -649,9 +691,15 @@ pub struct Binding {
     pub cache: Option<CacheResponse>,
 }
 
-/// Status for a bound claim; `secret` when the claim got a Secret.
+/// Status for a bound claim; `secret_uid` is the uid of the Secret the claim
+/// got, if it got one. Status is the controller's alone, so the uid it
+/// records there names a Secret the controller created.
 #[must_use]
-pub fn bound_status(c: &BuildKitClaim, b: &Binding, secret: bool) -> BuildKitClaimStatus {
+pub fn bound_status(
+    c: &BuildKitClaim,
+    b: &Binding,
+    secret_uid: Option<&str>,
+) -> BuildKitClaimStatus {
     BuildKitClaimStatus {
         phase: Some(ClaimPhase::Bound),
         allocation_id: Some(b.alloc_id.clone()),
@@ -661,8 +709,9 @@ pub fn bound_status(c: &BuildKitClaim, b: &Binding, secret: bool) -> BuildKitCla
             .metadata
             .name
             .as_deref()
-            .filter(|_| secret)
+            .filter(|_| secret_uid.is_some())
             .map(secret_name),
+        secret_uid: secret_uid.map(str::to_owned),
         pod: Some(b.pod.clone()),
         certificate: Some(b.certificate.clone()),
         expires_at: Some(b.expires_at.clone()),
@@ -710,6 +759,7 @@ fn finished(
     let mut s = c.status.clone().unwrap_or_default();
     s.phase = Some(phase);
     s.secret_name = None;
+    s.secret_uid = None;
     s.conditions = vec![condition(false, reason, message, c.metadata.generation)];
     s
 }
@@ -744,16 +794,6 @@ pub fn secret_rejected(e: &kube::Error) -> Option<String> {
         }
         _ => None,
     }
-}
-
-/// True when `s` is controlled by the claim with `uid`.
-#[must_use]
-pub fn controlled_by(s: &Secret, uid: &str) -> bool {
-    s.metadata
-        .owner_references
-        .iter()
-        .flatten()
-        .any(|o| o.uid == uid && o.controller == Some(true))
 }
 
 /// The Secret of an in-cluster claim, controlled by the claim.
