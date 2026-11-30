@@ -230,7 +230,7 @@ impl Backend for KubeBackend {
         Box::pin(async move {
             match written(done(t, api.delete(&name, &dp)).await) {
                 Write::Done | Write::Gone => Ok(()),
-                w => Err(format!("{w:?}")),
+                w => Err(w.to_string()),
             }
         })
     }

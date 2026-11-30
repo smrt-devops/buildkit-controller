@@ -147,7 +147,9 @@ mod tests {
             line.match_indices(pat)
                 .any(|(i, _)| starts_ident(i + pat.len()))
         };
-        after("= ?") || (line.contains("!(") && (after("(?") || after(", ?")))
+        after("= ?")
+            || (t.starts_with('?') && starts_ident(line.len() - t.len() + 1))
+            || (line.contains("!(") && (after("(?") || after(", ?")))
     }
 
     #[test]
@@ -177,6 +179,8 @@ mod tests {
         assert!(debug_field("info!(a = ?b, \"m\");"));
         assert!(debug_field("info!(?names, \"m\");"));
         assert!(debug_field("info!(x = 1, ?names, \"m\");"));
+        assert!(debug_field("    ?names,"));
+        assert!(!debug_field("    ?;"));
         assert!(!debug_field("info!(a = %b, \"m\");"));
         assert!(!debug_field("    // info!(a = ?b)"));
     }
