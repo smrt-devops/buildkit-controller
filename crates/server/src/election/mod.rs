@@ -12,7 +12,9 @@
 //!   Every leadership term has a fresh `term`, so a fenced-then-reacquired
 //!   leader is observably a new leader and consumers restart their work.
 //! * On shutdown the state goes to `Follower` first; the caller stops its
-//!   leader work, and only then cancels [`Elector::run`]'s token to release the Lease (see main).
+//!   leader work, and only then cancels [`Elector::run`]'s token. The elector
+//!   waits out `min(requestTimeout, fenceMargin)`, the bound of a leader call
+//!   already sent, and then releases the Lease (see main).
 
 use std::future::Future;
 use std::sync::Arc;
@@ -430,6 +432,12 @@ impl<A: LeaseApi, C: Clock> Elector<A, C> {
         if !self.holder_is_me() {
             return;
         }
+        // The caller has stopped leader work, but the API server may still
+        // commit a write it sent (an SSA with force has no precondition).
+        // Every leader call is abandoned within `min(requestTimeout,
+        // fenceMargin)`, so the next leader may start only after that.
+        let calls_end = self.clock.now() + self.t.request_timeout.min(self.t.fence_margin);
+        sleep_until(calls_end).await;
         // A renew that timed out here may still have committed, leaving our
         // resourceVersion stale. On a conflict, read the Lease and try once more.
         for retry in [true, false] {

@@ -14,6 +14,7 @@ use buildkit_controller_api::claim::BuildKitClaim;
 use buildkit_controller_api::v1alpha1::BuildKitPool;
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures::{Stream, stream};
+use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use kube::runtime::reflector::{self, Store};
 use kube::runtime::watcher;
@@ -27,12 +28,12 @@ use super::metrics::{PodCounts, ReconcileMetrics, TermGauges};
 use super::ops::{KubeClient, Timed};
 use super::pass::{self, CaView, PoolMemory, Settings};
 use super::plan::{PlanConfig, REAPPLY_AFTER};
-use super::pods::WorkerPod;
+use super::pods::{Alloc, WorkerPod};
 use super::registry_tls;
 use crate::alloc::claims;
 use crate::config::{Config, ElectionTiming};
 use crate::pki::LoadOutcome;
-use crate::render::LABEL_POOL;
+use crate::render::{ANN_CLAIM_UID, LABEL_POOL};
 use crate::runtime::AppContext;
 use crate::runtime::hooks::LeaderWork;
 use crate::runtime::leader::BoxFut;
@@ -424,7 +425,7 @@ async fn pass_once(term: &Term, key: &PoolKey) -> Option<Duration> {
         let ca = lock(&term.ca).clone();
         let pods = term.ctx.pods().state();
         let claims = term.ctx.claims_unlisted().listed(term.ctx.claims().state());
-        let waiting = waiting(&claims, &term.served, key);
+        let waiting = waiting(&claims, &pods, &term.served, key, &pool.uid().unwrap_or_default());
         // Boxed: the pass future (pod spawns and Secret writes) is too large for the stack.
         let out = Box::pin(pass::run(
             &term.ops,
@@ -484,11 +485,31 @@ fn pool_of(
         .find(|p| p.namespace().as_deref() == Some(key.0.as_str()) && p.name_any() == key.1)
 }
 
-/// How many `claims` of served namespaces wait for pool `key`.
-fn waiting(claims: &[Arc<BuildKitClaim>], served: &HashSet<String>, key: &PoolKey) -> i32 {
-    claims::queues(claims, served)
-        .get(key)
-        .map_or(0, |q| i32::try_from(q.len()).unwrap_or(i32::MAX))
+/// How many `claims` of served namespaces wait for pool `key` (uid
+/// `pool_uid`) without a worker. A bind patches the pod before it writes the
+/// claim's status, so a claim that a live allocated pod of the pool already
+/// names has its worker and is not demand.
+fn waiting(
+    claims: &[Arc<BuildKitClaim>],
+    pods: &[Arc<Pod>],
+    served: &HashSet<String>,
+    key: &PoolKey,
+    pool_uid: &str,
+) -> i32 {
+    let bound: HashSet<&str> = pods
+        .iter()
+        .filter(|p| {
+            WorkerPod::from_pod(p, &key.0, &key.1, pool_uid)
+                .is_some_and(|w| !w.terminating() && matches!(w.alloc, Alloc::Allocated(_)))
+        })
+        .filter_map(|p| p.annotations().get(ANN_CLAIM_UID).map(String::as_str))
+        .collect();
+    let n = claims::queues(claims, served).get(key).map_or(0, |q| {
+        q.iter()
+            .filter(|c| !c.metadata.uid.as_deref().is_some_and(|u| bound.contains(u)))
+            .count()
+    });
+    i32::try_from(n).unwrap_or(i32::MAX)
 }
 
 /// The scheduler key of the pool-independent CA pass; no pool has an empty
@@ -611,9 +632,69 @@ mod tests {
         let claims = vec![claim("a", "x"), claim("b", "y"), claim("b", "z")];
         let served: HashSet<String> = ["a", "b"].into_iter().map(str::to_owned).collect();
         let key = ("pools".to_owned(), "p".to_owned());
-        assert_eq!(waiting(&claims, &served, &key), 3);
+        assert_eq!(waiting(&claims, &[], &served, &key, "pool-uid"), 3);
         let b: Unlisted = ["b"].into_iter().collect();
-        assert_eq!(waiting(&b.listed(claims), &served, &key), 1);
+        assert_eq!(
+            waiting(&b.listed(claims), &[], &served, &key, "pool-uid"),
+            1
+        );
+    }
+
+    /// A bind patches the pod before it writes the claim's status, so a pass
+    /// in between sees the pod allocated to a claim still pending. That claim
+    /// has its worker: counting it as demand started a second worker on a
+    /// cold start of a `min: 0` pool. A claim whose pod is gone, retired or of
+    /// another pool still waits.
+    #[test]
+    fn a_claim_whose_pod_is_already_bound_is_not_waiting() {
+        let claim = |name: &str| {
+            let spec =
+                serde_json::from_value(json!({"poolRef": {"namespace": "pools", "name": "p"}}))
+                    .unwrap();
+            let mut c = BuildKitClaim::new(name, spec);
+            c.metadata.namespace = Some("a".into());
+            c.metadata.uid = Some(format!("uid-{name}"));
+            c.status = Some(serde_json::from_value(json!({"phase": "Pending"})).unwrap());
+            Arc::new(c)
+        };
+        let pod = |name: &str, owner: &str, alloc: &str, claim_uid: &str| {
+            let p: Pod = serde_json::from_value(json!({"metadata": {
+                "name": name, "namespace": "pools", "uid": format!("pod-{name}"),
+                "ownerReferences": [{"apiVersion": "buildkit.smrt-devops.net/v1alpha1",
+                    "kind": "BuildKitPool", "name": "p", "uid": owner, "controller": true}],
+                "annotations": {
+                    (crate::render::ANN_ALLOC): alloc,
+                    (ANN_CLAIM_UID): claim_uid,
+                },
+            }}))
+            .unwrap();
+            p
+        };
+        let id = "a".repeat(26);
+        let claims = vec![claim("x"), claim("y")];
+        let served: HashSet<String> = ["a"].into_iter().map(str::to_owned).collect();
+        let key = ("pools".to_owned(), "p".to_owned());
+        let n = |pods: Vec<Pod>| {
+            let pods: Vec<Arc<Pod>> = pods.into_iter().map(Arc::new).collect();
+            waiting(&claims, &pods, &served, &key, "pool-uid")
+        };
+        assert_eq!(n(vec![]), 2);
+        assert_eq!(n(vec![pod("p-0", "pool-uid", &id, "uid-x")]), 1);
+        assert_eq!(
+            n(vec![
+                pod("p-0", "pool-uid", &id, "uid-x"),
+                pod("p-1", "pool-uid", &id, "uid-y")
+            ]),
+            0
+        );
+        // Retired, of another pool, or terminating: the claim needs a worker.
+        assert_eq!(n(vec![pod("p-0", "pool-uid", "draining", "uid-x")]), 2);
+        assert_eq!(n(vec![pod("p-0", "other-uid", &id, "uid-x")]), 2);
+        let mut gone = pod("p-0", "pool-uid", &id, "uid-x");
+        gone.metadata.deletion_timestamp = Some(
+            k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(Timestamp::now()),
+        );
+        assert_eq!(n(vec![gone]), 2);
     }
 
     /// A pool in the controller's namespace never reaches the leader's store,
