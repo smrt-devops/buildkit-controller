@@ -1462,14 +1462,15 @@ impl Store {
         let keys: Vec<Path> = std::iter::once(data.clone())
             .chain(rest.iter().map(|(k, _)| k.clone()))
             .collect();
-        // The data first, so a marker never names a missing object.
+        // The data first, so a marker never names a missing object. Then
+        // the rest, [`RECORD_IO`] at a time: copied records can be many.
         let written = async {
             self.os.put(&data, PutPayload::from(body.clone())).await?;
-            futures::future::try_join_all(
-                rest.into_iter()
-                    .map(|(k, b)| async move { self.os.put(&k, PutPayload::from(b)).await }),
-            )
-            .await
+            stream::iter(rest)
+                .map(|(k, b)| async move { self.os.put(&k, PutPayload::from(b)).await })
+                .buffer_unordered(RECORD_IO)
+                .try_collect::<Vec<_>>()
+                .await
         }
         .await;
         if let Err(e) = written {
@@ -2035,6 +2036,48 @@ mod tests {
             kept > 0 && kept * gc::ENTRY_COST + store.stats().bytes <= budget,
             "{kept}"
         );
+        assert_eq!(store.keys(), store.listed().await);
+    }
+
+    /// A branch index over many trusted manifests copies each one with a
+    /// record of its own, but writes at most [`RECORD_IO`] records at once.
+    #[tokio::test]
+    async fn adopted_records_are_written_a_bounded_number_at_once() {
+        let probe = Arc::new(Probe::new(Arc::new(InMemory::new())));
+        let store = Store::open(probe.clone(), LIMITS, Parts::Buffered)
+            .await
+            .unwrap();
+        let mut children = Vec::new();
+        for i in 0..3 * RECORD_IO {
+            let body = Bytes::from(format!(r#"{{"mediaType":"x/y","n":{i}}}"#));
+            let d = Digest::of(&body);
+            let at = Reference::Digest(d.clone());
+            store
+                .put_manifest("ns/p/app", None, &at, None, body)
+                .await
+                .unwrap();
+            children
+                .push(serde_json::json!({"mediaType": "x/y", "digest": d.to_string(), "size": 1}));
+        }
+        let index = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": children,
+        }))
+        .unwrap();
+        store
+            .put_manifest(
+                "ns/p/br",
+                Some("ns/p/app"),
+                &Reference::Tag("main".into()),
+                None,
+                Bytes::from(index),
+            )
+            .await
+            .unwrap();
+        let copies = store.index().repos["ns/p/br"].manifests.len();
+        assert_eq!(copies, 3 * RECORD_IO + 1);
+        assert!(probe.peak_puts() <= RECORD_IO, "{}", probe.peak_puts());
         assert_eq!(store.keys(), store.listed().await);
     }
 
