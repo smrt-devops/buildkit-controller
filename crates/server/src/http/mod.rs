@@ -138,7 +138,7 @@ impl Component for HttpComponent {
             };
             let proxy = ProxyProtocol::from_config(&c.api.proxy_protocol, ctx.metrics(), "api")?;
             if proxy.is_on() {
-                info!(component = "http", trusted = ?proxy.trusted(), "API reads PROXY protocol v2 from trusted sources");
+                info!(component = "http", trusted = %crate::telemetry::joined(proxy.trusted()), "API reads PROXY protocol v2 from trusted sources");
             }
             serve_with_proxy(listener, router(state), certs, limits, proxy, shutdown).await;
             follower.cancel();

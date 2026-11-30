@@ -366,7 +366,10 @@ impl Loader {
                     })
                 }) {
                 Ok(c) => {
-                    info!(renew_at = ?c.renew_at, "edge client cert issued");
+                    info!(
+                        renew_at = c.renew_at.map(|t| t.to_string()),
+                        "edge client cert issued"
+                    );
                     self.client = Some(c);
                     self.pending.client = false;
                     changed = true;
@@ -394,7 +397,10 @@ impl Loader {
             };
             match r {
                 Ok(s) => {
-                    info!(renew_at = ?s.renew_at, "edge serving cert issued");
+                    info!(
+                        renew_at = s.renew_at.map(|t| t.to_string()),
+                        "edge serving cert issued"
+                    );
                     self.serving = Some(s);
                     self.serving_failing = false;
                     self.pending.serving = false;

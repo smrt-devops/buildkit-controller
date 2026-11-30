@@ -205,7 +205,7 @@ impl Front {
             }
             Write::Unknown => Err(AllocError::UpstreamError),
             w => {
-                error!(claim = %id, outcome = ?w, "creating claim");
+                error!(claim = %id, outcome = %w, "creating claim");
                 Err(AllocError::Internal)
             }
         }
@@ -259,7 +259,7 @@ impl Front {
         }
         let set = BTreeMap::from([(claims::ANN_SEEN_AT.to_owned(), fmt_ts(now))]);
         if let Err(e) = self.annotate(c, set).await {
-            warn!(claim = ?c.metadata.name, error = %e, "recording that a claim was asked for");
+            warn!(claim = c.metadata.name.as_deref(), error = %e, "recording that a claim was asked for");
         }
     }
 
@@ -281,7 +281,7 @@ impl Front {
             Write::Gone => Err(AllocError::NotFound),
             Write::Unknown => Err(AllocError::UpstreamError),
             w => {
-                error!(claim = name, outcome = ?w, "annotating claim");
+                error!(claim = name, outcome = %w, "annotating claim");
                 Err(AllocError::Internal)
             }
         }
@@ -327,7 +327,7 @@ impl Front {
             Write::Gone => Err(AllocError::NotFound),
             Write::Unknown => Err(AllocError::UpstreamError),
             w => {
-                error!(alloc_id = id, outcome = ?w, "deleting claim");
+                error!(alloc_id = id, outcome = %w, "deleting claim");
                 Err(AllocError::Internal)
             }
         }

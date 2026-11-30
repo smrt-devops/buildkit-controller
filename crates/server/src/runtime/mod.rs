@@ -140,7 +140,7 @@ impl AppContext {
         shutdown: &CancellationToken,
     ) -> Self {
         readiness.register("config").set();
-        tracing::info!(namespaces = ?settings.config.watched_namespaces(), "watch scope, [] = all namespaces");
+        tracing::info!(namespaces = %crate::telemetry::joined(settings.config.watched_namespaces()), "watch scope, [] = all namespaces");
         let stores = Stores::spawn(
             StoreSpec {
                 client: client.clone(),

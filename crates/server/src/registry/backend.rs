@@ -347,7 +347,7 @@ impl StoreConfig {
             None => bail!("store {} has no settings", self.url),
         };
         let names: Vec<&str> = self.option_names();
-        info!(store_url = %self.url, options = ?names, "store client built");
+        info!(store_url = %self.url, options = %crate::telemetry::joined(&names), "store client built");
         Ok(match root {
             Some(p) => Arc::new(PrefixStore::new(store, p.as_str())),
             None => store,
