@@ -14,7 +14,10 @@
 //!    budget. One that does not fit is removed and the scan goes on, so one
 //!    oversized push cannot empty the pool.
 //! 2. The same over every remaining candidate, against the budget of the
-//!    whole store.
+//!    whole store, except that the candidates of branch scopes (repositories
+//!    whose manifests were pushed with a trusted scope to read through) come
+//!    after all others. So branch caches are evicted first, oldest first, and
+//!    one pool's branch builds cannot push out another pool's trusted caches.
 //! 3. Mark and sweep: a repository keeps a blob link while a remaining
 //!    manifest of it reaches the blob, or while the link is younger than the
 //!    grace period and was not removed. A blob no repository links is deleted.
@@ -137,16 +140,20 @@ impl Entries<'_> {
 }
 
 /// Splits `cands` into those kept within `budget`, newest first, and those
-/// removed. A candidate costs the bytes of the blobs it adds and
-/// `entries.cost` for each index entry it adds.
+/// removed. Candidates of the `last` repositories are kept only after all
+/// others, newest first among them. A candidate costs the bytes of the blobs
+/// it adds and `entries.cost` for each index entry it adds.
 fn fit<'a>(
     idx: &'a Index,
     mut cands: Vec<Candidate<'a>>,
     budget: u64,
     entries: &Entries<'a>,
+    last: &HashSet<&str>,
 ) -> (Vec<Candidate<'a>>, Vec<Candidate<'a>>) {
     cands.sort_by(|a, b| {
-        b.2.cmp(&a.2)
+        last.contains(a.0)
+            .cmp(&last.contains(b.0))
+            .then_with(|| b.2.cmp(&a.2))
             .then_with(|| a.0.cmp(b.0))
             .then_with(|| a.1.cmp(b.1))
             .then_with(|| a.3.cmp(&b.3))
@@ -257,11 +264,20 @@ pub(super) fn plan(idx: &Index, budgets: &dyn Budgets, now: u64, grace: u64, ent
     let mut removed: Vec<(Candidate, Reason)> = Vec::new();
     let mut all = Vec::new();
     for (pool, cands) in pools {
-        let (kept, gone) = fit(idx, cands, budgets.pool(pool), &entries);
+        let (kept, gone) = fit(idx, cands, budgets.pool(pool), &entries, &HashSet::new());
         all.extend(kept);
         removed.extend(gone.into_iter().map(|c| (c, Reason::Pool)));
     }
-    let (_, gone) = fit(idx, all, budgets.total(), &entries);
+    // Over the whole store, trusted scopes are kept first and branch scopes
+    // get what room is left, so one pool's branch and fork builds cannot push
+    // out other pools' trusted caches.
+    let branches: HashSet<&str> = idx
+        .repos
+        .iter()
+        .filter(|(_, r)| r.manifests.values().any(|m| m.branch))
+        .map(|(n, _)| n.as_str())
+        .collect();
+    let (_, gone) = fit(idx, all, budgets.total(), &entries, &branches);
     removed.extend(gone.into_iter().map(|c| (c, Reason::Volume)));
 
     let mut out = Plan::default();
@@ -340,6 +356,7 @@ mod tests {
                 last_used: t,
                 persisted: t,
                 record: id(),
+                branch: false,
             },
         );
     }
@@ -421,8 +438,15 @@ mod tests {
         assert!(plan(&idx, &b, 100, 0, 0).evict.is_empty());
     }
 
+    /// Marks every manifest of `name` as pushed to a branch scope.
+    fn branch(idx: &mut Index, name: &str) {
+        for m in idx.repos.get_mut(name).unwrap().manifests.values_mut() {
+            m.branch = true;
+        }
+    }
+
     #[test]
-    fn the_volume_budget_evicts_across_pools_by_age() {
+    fn the_volume_budget_evicts_trusted_scopes_across_pools_by_age() {
         let mut idx = Index::default();
         put(&mut idx, "ns/p/a", 1, 30, &[], 10);
         put(&mut idx, "ns/q/a", 2, 20, &[], 10);
@@ -434,6 +458,57 @@ mod tests {
         assert_eq!(
             evicted(&plan(&idx, &b, 100, 0, 0)),
             vec![("ns/q/a".into(), 2, Reason::Volume)]
+        );
+    }
+
+    /// Branch scopes go before any trusted scope over the whole store,
+    /// oldest first among them, however new they are. The pool budget still
+    /// ranks by age alone.
+    #[test]
+    fn the_volume_budget_evicts_branch_scopes_first() {
+        let mut idx = Index::default();
+        put(&mut idx, "ns/p/a", 1, 10, &[], 10); // trusted, oldest
+        put(&mut idx, "ns/q/a", 2, 20, &[], 10); // trusted
+        put(&mut idx, "ns/p/br", 3, 90, &[], 10); // branch, newest
+        put(&mut idx, "ns/p/br", 4, 80, &[], 10);
+        put(&mut idx, "ns/p/br2", 5, 70, &[], 10);
+        for name in ["ns/p/br", "ns/p/br2"] {
+            branch(&mut idx, name);
+        }
+        // Room for three manifests: both trusted ones and the newest branch one.
+        let b = FixedBudgets {
+            pool: u64::MAX,
+            total: 30,
+        };
+        assert_eq!(
+            evicted(&plan(&idx, &b, 100, 0, 0)),
+            vec![
+                ("ns/p/br".into(), 4, Reason::Volume),
+                ("ns/p/br2".into(), 5, Reason::Volume)
+            ]
+        );
+        // Room for one: trusted scopes go only once no branch scope is left.
+        let b = FixedBudgets {
+            pool: u64::MAX,
+            total: 10,
+        };
+        assert_eq!(
+            evicted(&plan(&idx, &b, 100, 0, 0)),
+            vec![
+                ("ns/p/a".into(), 1, Reason::Volume),
+                ("ns/p/br".into(), 3, Reason::Volume),
+                ("ns/p/br".into(), 4, Reason::Volume),
+                ("ns/p/br2".into(), 5, Reason::Volume)
+            ]
+        );
+        // A pool budget still evicts by age alone, branch or not.
+        let b = FixedBudgets {
+            pool: 30,
+            total: u64::MAX,
+        };
+        assert_eq!(
+            evicted(&plan(&idx, &b, 100, 0, 0)),
+            vec![("ns/p/a".into(), 1, Reason::Pool)]
         );
     }
 

@@ -28,7 +28,8 @@ use crate::proc::{Spawned, host_platform, output, status, until, write};
 use crate::root;
 
 const NS: &str = "bk-system";
-const POOL_NS: &str = "ci";
+/// Prefixed like the other suites' pool namespaces: crd-verify creates `ci` on the shared cluster.
+pub(crate) const POOL_NS: &str = "e2e-ci";
 const OIDC_HOST: &str = "mock-oidc.bk-oidc.svc";
 /// The API URL clients use, through the Gateway.
 /// The loopback host ports kind publishes the Gateway's API and edge listeners

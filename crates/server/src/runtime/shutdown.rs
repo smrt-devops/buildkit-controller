@@ -167,8 +167,9 @@ async fn abort_running<'a>(stages: impl Iterator<Item = &'a mut Stage>) {
 /// Hand leadership over: wait for `reconciler` (the caller has already told the
 /// reconciler supervisor to stop) and stop every leader-gated component in
 /// `leader` (aborted at `deadline`), and only then cancel `release`, the
-/// elector's token, and wait for the elector to give up the Lease. No leader
-/// work of this replica can overlap the next leader's.
+/// elector's token, and wait for the elector to give up the Lease once a call
+/// already sent can no longer commit. No leader work of this replica can
+/// overlap the next leader's.
 pub async fn step_down(
     reconciler: impl Future<Output = ()>,
     leader: Stages,

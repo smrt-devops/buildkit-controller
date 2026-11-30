@@ -17,7 +17,10 @@ use object_store::memory::InMemory;
 use super::testing::Probe;
 use super::*;
 use crate::pki::WorkerIdentity;
-use crate::registry::store::{MAX_UPLOADS_PER_OWNER, Parts};
+use crate::registry::api::BODY_IDLE;
+use crate::registry::store::{
+    MAX_UPLOADS, MAX_UPLOADS_PER_OWNER, MAX_UPLOADS_PER_POOL, PART_IDLE, Parts,
+};
 
 fn worker(pod: &str) -> WorkerIdentity {
     WorkerIdentity {
@@ -38,6 +41,7 @@ fn grants() -> StaticGrants {
         .with("ns", "writer", g("ns/p/app", Writes::Scope))
         .with("ns", "reader", g("ns/p/app", Writes::Nothing))
         .with("ns", "other", g("ns/p/other", Writes::Scope))
+        .with("ns", "q", g("ns/q/app", Writes::Scope))
         .with("ns", "wide", g("ns/p", Writes::Scope))
         .with("ns", "branch", g("ns/p/app", branch("ns/p/br")))
         .with("ns", "branch2", g("ns/p/app", branch("ns/p/br2")))
@@ -933,6 +937,64 @@ async fn a_branch_manifest_borrows_only_from_its_own_trusted_scope(kind) {
 
 store_test! {
 #[tokio::test]
+async fn a_branch_index_keeps_the_trusted_child_manifests_it_borrows(kind) {
+    let f = fixture(kind, "adopt").await;
+    let reg = &f.reg;
+    // The trusted scope holds an image index over one image manifest.
+    let layer = push_blob(reg, "writer", "ns/p/app", b"trusted layer").await;
+    let other = push_blob(reg, "writer", "ns/p/app", b"trusted only").await;
+    let image = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": layer.to_string(), "size": 1}],
+    }))
+    .unwrap();
+    let child = Digest::of(&image);
+    let r = call(
+        reg,
+        "writer",
+        Method::PUT,
+        &format!("/v2/ns/p/app/manifests/{child}"),
+        &[("content-type", "application/vnd.oci.image.manifest.v1+json")],
+        &image,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let r = put_index(reg, "writer", "ns/p/app", "main", &[&child, &other]).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    reg.store.set_last_used(1);
+    // The branch pushes an index of the same child, which it reads through
+    // the fallback, as containerd skips a child the registry already has.
+    let r = put_index(reg, "branch", "ns/p/br", "main", &[&child]).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    assert!(has_key(reg, &format!("repos/ns/p/br/_manifests/{}/", child.hex())).await);
+    // The pool budget holds the branch's tree and not the older trusted one.
+    let budgets = FixedBudgets {
+        pool: 10 * gc::ENTRY_COST,
+        total: u64::MAX,
+    };
+    reg.store.gc(&budgets, Duration::ZERO).await;
+    assert!(reg.store.manifest("ns/p/app", &Reference::Digest(child.clone())).is_none());
+    assert!(!reg.store.links("ns/p/app").contains(&layer));
+    // The branch still resolves the whole tree on its own, also after a
+    // restart.
+    let reopened = f.bed.registry(1 << 20).await;
+    for reg in [reg, &reopened] {
+        for path in [
+            "/v2/ns/p/br/manifests/main".to_owned(),
+            format!("/v2/ns/p/br/manifests/{child}"),
+            format!("/v2/ns/p/br/blobs/{layer}"),
+        ] {
+            let r = call(reg, "branch", Method::GET, &path, &[], b"").await;
+            assert_eq!(r.status, StatusCode::OK, "{path}");
+        }
+    }
+    assert_eq!(reg.store.keys(), reg.store.listed().await);
+}
+}
+
+store_test! {
+#[tokio::test]
 async fn names_and_routes_outside_the_subset_are_refused(kind) {
     let f = fixture(kind, "routes").await;
     let reg = &f.reg;
@@ -1104,6 +1166,118 @@ async fn one_worker_cannot_hold_every_upload_slot(kind) {
 
 store_test! {
 #[tokio::test]
+async fn many_workers_of_one_pool_cannot_take_another_pools_slots(kind) {
+    let f = fixture(kind, "pool-slots").await;
+    let reg = &f.reg;
+    // Enough workers of pool p to fill every slot if nothing stopped them.
+    let mut opened = 0;
+    for w in 0..(MAX_UPLOADS / MAX_UPLOADS_PER_OWNER) {
+        for _ in 0..MAX_UPLOADS_PER_OWNER {
+            opened += usize::from(
+                reg.store
+                    .start_upload("ns/p/app", &format!("w{w}"))
+                    .unwrap()
+                    .is_some(),
+            );
+        }
+    }
+    assert_eq!(opened, MAX_UPLOADS_PER_POOL);
+    assert_eq!(
+        open_upload(reg, "q", "ns/q/app").await.status,
+        StatusCode::ACCEPTED
+    );
+    let r = open_upload(reg, "writer", "ns/p/app").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+}
+}
+
+/// Opens an upload of `owner` into `repo` through the store and appends
+/// `data` to it.
+async fn append_as(
+    reg: &Registry,
+    owner: &str,
+    repo: &str,
+    data: &'static [u8],
+) -> Result<String, StoreError> {
+    let id = reg.store.start_upload(repo, owner).unwrap().unwrap();
+    let mut up = reg.store.upload(repo, &id).unwrap().unwrap();
+    let body = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(data))]);
+    reg.store
+        .append(&mut up, body, BODY_IDLE)
+        .await
+        .map(|()| id)
+}
+
+store_test! {
+#[tokio::test]
+async fn many_workers_of_one_pool_cannot_take_another_pools_upload_bytes(kind) {
+    let bed = Bed::new(kind, "pool-bytes");
+    // One worker may hold 8 bytes, one pool 16, all of them 32.
+    let limits = StoreLimits {
+        max_blob: 8,
+        max_upload_bytes: 32,
+        max_size: u64::MAX,
+    };
+    let reg = bed.registry_on(bed.os(), limits).await;
+    for w in ["w0", "w1"] {
+        append_as(&reg, w, "ns/p/app", b"12345678").await.unwrap();
+    }
+    for w in ["w2", "w3"] {
+        assert!(matches!(
+            append_as(&reg, w, "ns/p/other", b"12345678").await,
+            Err(StoreError::UploadSpace)
+        ));
+    }
+    // The other half is still there for pool q.
+    for w in ["q0", "q1"] {
+        append_as(&reg, w, "ns/q/app", b"12345678").await.unwrap();
+    }
+}
+}
+
+store_test! {
+#[tokio::test]
+async fn an_idle_upload_that_holds_bytes_expires_and_gives_them_back(kind) {
+    let bed = Bed::new(kind, "idle-bytes");
+    let limits = StoreLimits {
+        max_blob: 8,
+        max_upload_bytes: 32,
+        max_size: u64::MAX,
+    };
+    let reg = bed.registry_on(bed.os(), limits).await;
+    // Four workers of two pools fill the upload space, then go quiet.
+    let mut held = Vec::new();
+    for (w, repo) in [("w0", "ns/p/app"), ("w1", "ns/p/app"), ("w2", "ns/q/app"), ("w3", "ns/q/app")] {
+        held.push((repo, append_as(&reg, w, repo, b"12345678").await.unwrap()));
+    }
+    let empty = reg.store.start_upload("ns/p/app", "w4").unwrap().unwrap();
+    assert!(matches!(
+        append_as(&reg, "r0", "ns/r/app", b"1").await,
+        Err(StoreError::UploadSpace)
+    ));
+    // Within the idle bound, nothing expires.
+    assert_eq!(reg.store.expire_uploads(UPLOAD_TTL).await, 0);
+    let age = |repo: &str, id: &str| {
+        reg.store.upload(repo, id).unwrap().unwrap().idle_for(PART_IDLE);
+    };
+    let (repo, id) = held.pop().unwrap();
+    age(repo, &id);
+    age("ns/p/app", &empty);
+    // A collection ends the idle upload that holds bytes, not the empty one.
+    assert_eq!(reg.store.expire_uploads(UPLOAD_TTL).await, 1);
+    assert!(reg.store.upload(repo, &id).unwrap().is_none());
+    assert!(reg.store.upload("ns/p/app", &empty).unwrap().is_some());
+    append_as(&reg, "r0", "ns/r/app", b"12345678").await.unwrap();
+    // A push that finds no space ends idle uploads first.
+    let (repo, id) = held.pop().unwrap();
+    age(repo, &id);
+    append_as(&reg, "r1", "ns/r/app", b"12345678").await.unwrap();
+    assert!(reg.store.upload(repo, &id).unwrap().is_none());
+}
+}
+
+store_test! {
+#[tokio::test]
 async fn open_uploads_are_bounded_in_bytes_per_worker_and_in_total(kind) {
     let bed = Bed::new(kind, "upload-bytes");
     // One worker may hold max(12 / 4, 8) = 8 bytes; all of them 12.
@@ -1136,10 +1310,10 @@ async fn open_uploads_are_bounded_in_bytes_per_worker_and_in_total(kind) {
             .status,
         StatusCode::NOT_FOUND
     );
-    // Over the total: another worker is refused too.
-    let (_, r) = patch("other", "ns/p/other", b"12345").await;
+    // Over the total: a worker of another pool is refused too.
+    let (_, r) = patch("q", "ns/q/app", b"12345").await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
-    let (_, r) = patch("other", "ns/p/other", b"1234").await;
+    let (_, r) = patch("q", "ns/q/app", b"1234").await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     // A finished upload gives its bytes back.
     let d = Digest::of(b"12345678");
@@ -1153,7 +1327,7 @@ async fn open_uploads_are_bounded_in_bytes_per_worker_and_in_total(kind) {
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED);
-    // 4 held by the other worker plus 8 is exactly the total.
+    // 4 held by the worker of pool q plus 8 is exactly the total.
     let (_, r) = patch("writer", "ns/p/app", b"abcdefgh").await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
 }
@@ -1307,6 +1481,8 @@ async fn the_listener_admits_only_worker_client_certs(kind) {
         stop.clone(),
     ));
 
+    // reqwest is built without a provider of its own.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let client = |identity: Option<(String, String)>| {
         let mut b = reqwest::Client::builder()
             .tls_certs_only([reqwest::Certificate::from_pem(ca.pem().as_bytes()).unwrap()]);

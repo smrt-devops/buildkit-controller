@@ -22,18 +22,27 @@ The release workflow signs the image and the OCI chart with cosign (keyless, thr
 IMAGE=ghcr.io/smrt-devops/buildkit-controller DIGEST=sha256:<image digest from the release notes>
 cosign verify "$IMAGE@$DIGEST" \
   --certificate-identity https://github.com/smrt-devops/buildkit-controller/.github/workflows/release.yml@refs/tags/v0.6.0 \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify "oci://$IMAGE@$DIGEST" -R smrt-devops/buildkit-controller
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-trigger push \
+  --certificate-github-workflow-ref refs/tags/v0.6.0
+gh attestation verify "oci://$IMAGE@$DIGEST" -R smrt-devops/buildkit-controller \
+  --signer-workflow smrt-devops/buildkit-controller/.github/workflows/release.yml --source-ref refs/tags/v0.6.0
 
 CHART=ghcr.io/smrt-devops/charts/buildkit-controller CHART_DIGEST=sha256:<chart digest from the release notes>
 cosign verify "$CHART@$CHART_DIGEST" \
   --certificate-identity https://github.com/smrt-devops/buildkit-controller/.github/workflows/release.yml@refs/tags/v0.6.0 \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify "oci://$CHART@$CHART_DIGEST" -R smrt-devops/buildkit-controller
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-trigger push \
+  --certificate-github-workflow-ref refs/tags/v0.6.0
+gh attestation verify "oci://$CHART@$CHART_DIGEST" -R smrt-devops/buildkit-controller \
+  --signer-workflow smrt-devops/buildkit-controller/.github/workflows/release.yml --source-ref refs/tags/v0.6.0
 
 curl -sSfLO https://github.com/smrt-devops/buildkit-controller/releases/download/v0.6.0/buildkit-controller-0.6.0.tgz
-gh attestation verify buildkit-controller-0.6.0.tgz -R smrt-devops/buildkit-controller
+gh attestation verify buildkit-controller-0.6.0.tgz -R smrt-devops/buildkit-controller \
+  --signer-workflow smrt-devops/buildkit-controller/.github/workflows/release.yml --source-ref refs/tags/v0.6.0
 ```
+
+The extra flags bind the signature to a push of a `v*` tag to this workflow. Also check that the source commit is on `main`, for example `git merge-base --is-ancestor <commit> origin/main` with the commit from `gh attestation verify --format json`. The release gate runs inside the workflow it protects, so this check is yours to make. [Security](../../SECURITY.md#what-protects-releases) says what else protects a release.
 
 The SBOM attestations sit on the per-platform image digests, not on the index digest, so `cosign verify-attestation --type spdxjson` takes the digest of the platform you run.
 

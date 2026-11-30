@@ -18,6 +18,9 @@ pub struct Probe {
     inner: Arc<dyn ObjectStore>,
     gets: Mutex<Vec<String>>,
     multiparts: AtomicUsize,
+    /// Puts in flight now, and the most seen at once.
+    puts: AtomicUsize,
+    peak_puts: AtomicUsize,
     fail_puts: watch::Sender<bool>,
     fail_all: watch::Sender<bool>,
     /// Delete batches that may still run; after them every delete fails.
@@ -39,6 +42,8 @@ impl Probe {
             inner,
             gets: Mutex::default(),
             multiparts: AtomicUsize::new(0),
+            puts: AtomicUsize::new(0),
+            peak_puts: AtomicUsize::new(0),
             fail_puts: watch::Sender::new(false),
             fail_all: watch::Sender::new(false),
             batches: Mutex::new(None),
@@ -54,6 +59,11 @@ impl Probe {
     /// Multipart uploads started so far.
     pub fn multiparts(&self) -> usize {
         self.multiparts.load(Ordering::Relaxed)
+    }
+
+    /// The most puts that were in flight at once.
+    pub fn peak_puts(&self) -> usize {
+        self.peak_puts.load(Ordering::Relaxed)
     }
 
     /// Fails every put and multipart write from now on, or no longer.
@@ -133,7 +143,13 @@ impl ObjectStore for Probe {
         opts: PutOptions,
     ) -> Result<PutResult> {
         self.check_put()?;
-        self.inner.put_opts(location, payload, opts).await
+        let now = self.puts.fetch_add(1, Ordering::Relaxed) + 1;
+        self.peak_puts.fetch_max(now, Ordering::Relaxed);
+        // Let other puts start, as a store with latency would.
+        tokio::task::yield_now().await;
+        let r = self.inner.put_opts(location, payload, opts).await;
+        self.puts.fetch_sub(1, Ordering::Relaxed);
+        r
     }
 
     async fn put_multipart_opts(

@@ -825,6 +825,53 @@ buildctl --addr unix:///run/user/1000/buildkit/buildkitd.sock build --frontend d
     })
     .await;
 
+    // 2b. Cold start makes one worker per claim. A `min: 0` pool with room for
+    // two gets one claim. The bind patches the pod about a second before it
+    // writes the claim's status; the pass between them once counted the claim
+    // again and started a second pod. 10 s after the bind covers that window.
+    let mark = h.mark();
+    h.pools
+        .create(
+            &PostParams::default(),
+            &pool_json("c", &h.image, 0, 2, "Allow"),
+        )
+        .await
+        .unwrap();
+    h.demand("c", 1).await;
+    let took = until("1 Ready pod bound in c", 300, || async {
+        let pods = h.list("c").await;
+        pods.len() == 1 && allocated(&pods) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let names: BTreeSet<String> = rec.lock().unwrap().pods[mark..]
+        .iter()
+        .filter(|e| e.0 == "c")
+        .map(|e| e.1.clone())
+        .collect();
+    assert_eq!(
+        names,
+        BTreeSet::from(["c-0".to_owned()]),
+        "one claim, one worker"
+    );
+    // Deleted only once settled, so no status patch of c races the delete.
+    h.no_demand("c").await;
+    until("c-0 retired and gone", 120, || async {
+        h.list("c").await.is_empty()
+    })
+    .await;
+    until_status(&h, "c", 60, |s| {
+        [s.warm, s.starting, s.allocated, s.waiting]
+            .iter()
+            .all(|n| n.unwrap_or(0) == 0)
+    })
+    .await;
+    h.pools.delete("c", &DeleteParams::default()).await.unwrap();
+    summary.push(format!(
+        "S2b PASS: one claim on a min-0 pool (max 2): c-0 bound in {}s, no other pod created in the 10s after",
+        took.as_secs()
+    ));
+
     // 3. Idle reaping. Free pods above min retire after idleTimeout (1m).
     scale(&h, "p", 4).await;
     until("4 Ready free pods in p", 300, || async {

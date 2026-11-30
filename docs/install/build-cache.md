@@ -202,14 +202,14 @@ Two budgets bound what the cache holds:
 
 Each item costs its blob bytes plus 64 KiB for each index entry it adds: a blob link, a manifest, each reference in a manifest, and a tag. So many tags or tiny manifests use up a budget too, and the in-memory index stays small.
 
-Garbage collection runs at start-up and every `cache.gcInterval` (10 minutes). Per pool and then over the whole store, it keeps the newest items while they fit the budget: manifests by their last pull or push, and blobs of uploads that no manifest references yet by when they were linked or last read. An item that does not fit is removed and the scan goes on, so one oversized push cannot empty a pool. A mark and sweep then deletes blobs that nothing references. While the registry cannot list pools, it evicts nothing for a pool budget.
+Garbage collection runs at start-up and every `cache.gcInterval` (10 minutes). Per pool and then over the whole store, it keeps the newest items while they fit the budget: manifests by their last pull or push, and blobs of uploads that no manifest references yet by when they were linked or last read. An item that does not fit is removed and the scan goes on, so one oversized push cannot empty a pool. Within a pool, branch caches and the shared cache compete by age alone. Over the whole store, the shared caches of every pool are kept first and branch caches get the room that is left, so branch caches are evicted first, oldest first, and a shared cache goes only once no branch cache is left. One pool's pull request builds therefore cannot push out another pool's shared caches. A mark and sweep then deletes blobs that nothing references. While the registry cannot list pools, it evicts nothing for a pool budget.
 
 Between collections the stored cache can grow past `cache.maxSize`, but only so far. The registry refuses a blob or manifest commit with `429` when the stored bytes plus the bytes of uploads in progress would pass `cache.maxSize` plus `cache.maxUploadSize`. It keeps refusing until the next collection brings the store back within budget, and logs a warning while it does. Exports carry `ignore-error=true`, so those builds still succeed, uncached.
 
 Other limits:
 
 - A blob over `cache.maxBlobSize` (5Gi) is refused.
-- Uploads in progress may hold `cache.maxUploadSize` (10Gi) together. One worker may hold a quarter of it, or one `cache.maxBlobSize` if that is larger, and gets `429` beyond that. An upload session idle for 1 hour is deleted. A trusted caller keeps its share until its uploads end or expire, so one tenant can make other tenants' exports fail with `429` for up to an hour.
+- Uploads in progress may hold `cache.maxUploadSize` (10Gi) together. One worker may hold a quarter of it, or one `cache.maxBlobSize` if that is larger, and the workers of one pool half of it, and they get `429` beyond that. Likewise at most 1024 uploads are open at once, 64 for one worker and 512 for one pool. An upload session idle for 1 hour is deleted. An upload that has received bytes and then sees no request for 2 minutes is deleted at the next collection, or as soon as another upload needs the space, so idle uploads cannot hold the space for long.
 - The registry holds at most 16 manifest pushes at once. A push that finds no free slot gets `429` with `Retry-After: 1`, and a manifest body must arrive within 30 s. A manifest whose media type is not a visible-ASCII `type/subtype` is refused with `400 MANIFEST_INVALID`.
 - The registry takes at most 64 connections from one address and gives each TLS handshake 5 s.
 
@@ -264,7 +264,7 @@ What this guarantees:
 - The registry never mounts a blob from one repository into another. It makes one exception: a manifest pushed to a branch cache may reference a layer that the shared cache of the same scope holds, and the registry links that layer in. The branch could already read it through the fallback. A layer that only another repository or branch holds must be uploaded again. Each layer is stored once, however many caches link it.
 - Untrusted builds of a repository read everything a trusted build exported, intermediate stages included (`mode=max`). Keep secrets out of every build stage that a trusted build caches.
 
-Branch caches count against the pool budget like everything else, so a burst of pull request builds can evict older manifests of the shared cache.
+Branch caches count against the pool budget like everything else, so a burst of pull request builds can evict older manifests of the shared cache of the same pool. When the store as a whole is over `cache.maxSize`, branch caches go first (see [Limits and garbage collection](#limits-and-garbage-collection)). A branch manifest that names a manifest of the shared cache, such as an image index over the shared platform manifests, gets its own copy of those manifests, so the branch keeps the whole tree after the shared cache evicts it.
 
 ## Moving between the volume and a store
 

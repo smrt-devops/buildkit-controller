@@ -15,7 +15,7 @@
 //! rebuilds them from the manifest records, which carry each manifest's
 //! references, so the open never reads a manifest body or a tag.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::str::FromStr;
@@ -158,13 +158,36 @@ pub(super) struct Manifest {
     pub persisted: u64,
     /// The id of its record's key.
     pub record: Id,
+    /// Pushed to a branch scope, which reads through to a trusted scope. The
+    /// volume budget evicts the manifests of such repositories first.
+    pub branch: bool,
 }
 
+/// The record line that marks a manifest of a branch scope.
+const BRANCH_LINE: &str = "branch";
+
 impl Manifest {
-    /// The record: media type, last-used time, one line per reference.
+    /// A manifest pushed at `now`, with a new record id.
+    fn new(media_type: String, refs: Vec<Digest>, now: u64, branch: bool) -> io::Result<Self> {
+        Ok(Self {
+            media_type,
+            refs,
+            last_used: now,
+            persisted: now,
+            record: Id::random()?,
+            branch,
+        })
+    }
+
+    /// The record: media type, last-used time, [`BRANCH_LINE`] for a branch
+    /// scope, then one line per reference.
     fn record_text(&self) -> String {
         use std::fmt::Write as _;
-        let head = format!("{}\n{}\n", self.media_type, self.last_used);
+        let mut head = format!("{}\n{}\n", self.media_type, self.last_used);
+        if self.branch {
+            head.push_str(BRANCH_LINE);
+            head.push('\n');
+        }
         self.refs.iter().fold(head, |mut s, r| {
             let _ = writeln!(s, "{r}");
             s
@@ -172,9 +195,10 @@ impl Manifest {
     }
 
     fn parse_record(text: &str, record: Id) -> Option<Self> {
-        let mut lines = text.lines();
+        let mut lines = text.lines().peekable();
         let media_type = lines.next().filter(|m| !m.is_empty())?.to_owned();
         let last_used = lines.next()?.parse().ok()?;
+        let branch = lines.next_if_eq(&BRANCH_LINE).is_some();
         let mut refs = lines
             .map(|l| l.parse().ok())
             .collect::<Option<Vec<Digest>>>()?;
@@ -186,6 +210,7 @@ impl Manifest {
             last_used,
             persisted: last_used,
             record,
+            branch,
         })
     }
 }
@@ -304,6 +329,18 @@ impl Upload {
     pub fn size(&self) -> u64 {
         self.size
     }
+
+    /// Whether it holds received bytes or a part permit, which other uploads
+    /// may be waiting for.
+    fn holds(&self) -> bool {
+        self.size > 0 || self.permit.is_some()
+    }
+
+    /// Moves its last request back by `by`, as if it had been idle that long.
+    #[cfg(test)]
+    pub(super) fn idle_for(&mut self, by: Duration) {
+        self.touched = self.touched.checked_sub(by).unwrap_or(self.touched);
+    }
 }
 
 /// A blob found by [`Store::blob`]: its size, and what [`Store::read`] needs.
@@ -345,6 +382,9 @@ pub struct GcReport {
 pub const MAX_UPLOADS: usize = 1024;
 /// Uploads one worker may hold open at once.
 pub const MAX_UPLOADS_PER_OWNER: usize = 64;
+/// Uploads the workers of one pool may hold open at once: half, so one
+/// pool's workers cannot take every slot.
+pub const MAX_UPLOADS_PER_POOL: usize = MAX_UPLOADS / 2;
 /// Record reads at open, and record writes in a collection, in flight at once.
 const RECORD_IO: usize = 32;
 /// Part buffers of uploads to a bucket, over all uploads.
@@ -353,9 +393,9 @@ pub const PART_PERMITS: usize = 48;
 pub const PART_PERMITS_PER_OWNER: usize = PART_PERMITS / 4;
 /// A part: the smallest S3 and the GCS XML API take, except the last.
 pub const PART_SIZE: usize = 5 << 20;
-/// An upload that holds a part permit and has seen no request for this long
-/// is aborted when a permit is wanted, and at each collection. Twice the
-/// longest gap within a request body.
+/// An upload that holds received bytes or a part permit and has seen no
+/// request for this long is aborted when upload space or a permit is wanted,
+/// and at each collection. Twice the longest gap within a request body.
 pub const PART_IDLE: Duration = Duration::from_mins(2);
 
 /// How the store takes the parts of an upload.
@@ -374,7 +414,7 @@ pub struct StoreLimits {
     /// Largest blob accepted.
     pub max_blob: u64,
     /// Bytes all open uploads may hold together. One worker may hold a
-    /// quarter of it, and never less than one largest blob.
+    /// quarter of it and one pool half, and never less than one largest blob.
     pub max_upload_bytes: u64,
     /// The budget of the whole store, as garbage collection charges it.
     /// Between collections the store may pass it by the upload space and no
@@ -383,7 +423,7 @@ pub struct StoreLimits {
     pub max_size: u64,
 }
 
-/// What one owner's open uploads hold.
+/// What one owner's, or one pool's, open uploads hold.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Held {
     slots: usize,
@@ -391,12 +431,33 @@ struct Held {
     permits: usize,
 }
 
-/// Slots, bytes and part permits held by open uploads, in total and per
-/// owner.
+/// Slots, bytes and part permits held by open uploads, in total, per owner
+/// and per pool (`<namespace>/<pool>` of the upload's repository; permits
+/// are not counted per pool).
 #[derive(Debug, Default)]
 struct Quota {
     bytes: u64,
     owners: HashMap<String, Held>,
+    pools: HashMap<String, Held>,
+}
+
+/// Takes back `slots`, `bytes` and `permits` from the share of `key` in
+/// `shares`, and forgets a share that holds nothing.
+fn give_back(
+    shares: &mut HashMap<String, Held>,
+    key: &str,
+    slots: usize,
+    bytes: u64,
+    permits: usize,
+) {
+    if let Some(o) = shares.get_mut(key) {
+        o.slots = o.slots.saturating_sub(slots);
+        o.bytes = o.bytes.saturating_sub(bytes);
+        o.permits = o.permits.saturating_sub(permits);
+        if *o == Held::default() {
+            shares.remove(key);
+        }
+    }
 }
 
 type Slot = Arc<tokio::sync::Mutex<Upload>>;
@@ -516,6 +577,101 @@ fn borrowed(
     Ok(out)
 }
 
+/// What a manifest of a branch scope takes over from its trusted scope so
+/// that the branch holds everything the manifest reaches, not only what the
+/// trusted scope still keeps.
+#[derive(Debug, Default)]
+struct Adopted {
+    /// Manifests of the trusted scope the new manifest reaches and the branch
+    /// lacks: digest, media type and references.
+    manifests: Vec<(Digest, String, Vec<Digest>)>,
+    /// References of those manifests that the branch does not link and the
+    /// new manifest does not name itself.
+    links: BTreeSet<Digest>,
+}
+
+impl Adopted {
+    /// The index entries it adds, as [`gc::ENTRY_COST`] charges them.
+    fn charge(&self) -> u64 {
+        let manifests: usize = self.manifests.iter().map(|(_, _, r)| 1 + r.len()).sum();
+        ((manifests + self.links.len()) as u64).saturating_mul(gc::ENTRY_COST)
+    }
+
+    /// Matches what is to be adopted now against the `copies` of `repo`
+    /// whose records were written ahead. Returns the copies to install, the
+    /// links to add and the records of copies no longer needed. Fails when a
+    /// manifest to adopt has no copy.
+    #[allow(clippy::type_complexity)]
+    fn take(
+        self,
+        repo: &str,
+        copies: Vec<(Digest, Manifest)>,
+    ) -> Result<(Vec<(Digest, Manifest)>, BTreeSet<Digest>, Vec<Path>), StoreError> {
+        let needed = |c: &Digest| self.manifests.iter().any(|(n, ..)| n == c);
+        let (keep, spare): (Vec<_>, Vec<_>) = copies.into_iter().partition(|(c, _)| needed(c));
+        if let Some((n, ..)) = self
+            .manifests
+            .iter()
+            .find(|(n, ..)| !keep.iter().any(|(c, _)| c == n))
+        {
+            return Err(StoreError::ManifestBlobUnknown(n.clone()));
+        }
+        let spare = spare.iter().map(|(c, m)| record_key(repo, c, m)).collect();
+        Ok((keep, self.links, spare))
+    }
+}
+
+/// The key of the record of manifest `m`, digest `d`, of `repo`.
+fn record_key(repo: &str, d: &Digest, m: &Manifest) -> Path {
+    Key::Record {
+        repo: repo.to_owned(),
+        digest: d.clone(),
+        id: m.record.clone(),
+    }
+    .path()
+}
+
+/// The [`Adopted`] of a manifest of `repo` with `refs`: the manifests of
+/// `fallback` that `refs` reach, through manifests of `fallback`, and that
+/// `repo` does not hold, with the references they add. Fails when such a
+/// reference is not a stored blob linked in `repo` or `fallback`.
+fn adopted(
+    idx: &Index,
+    repo: &str,
+    fallback: Option<&str>,
+    refs: &[Digest],
+) -> Result<Adopted, StoreError> {
+    let mut out = Adopted::default();
+    let Some(trusted) = fallback.and_then(|f| idx.repos.get(f)) else {
+        return Ok(out);
+    };
+    let own = idx.repos.get(repo);
+    let mut seen = HashSet::new();
+    let mut stack: Vec<&Digest> = refs.iter().collect();
+    while let Some(d) = stack.pop() {
+        if !seen.insert(d) || own.is_some_and(|r| r.manifests.contains_key(d)) {
+            continue;
+        }
+        let Some(m) = trusted.manifests.get(d) else {
+            continue;
+        };
+        out.manifests
+            .push((d.clone(), m.media_type.clone(), m.refs.clone()));
+        for r in &m.refs {
+            let linked = own.is_some_and(|o| o.links.contains_key(r));
+            if !linked && refs.binary_search(r).is_err() {
+                if !idx.blobs.contains_key(r) || !trusted.links.contains_key(r) {
+                    return Err(StoreError::ManifestBlobUnknown(r.clone()));
+                }
+                out.links.insert(r.clone());
+            }
+            stack.push(r);
+        }
+    }
+    out.manifests.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
 fn link(idx: &mut Index, repo: &str, d: &Digest) {
     let links = &mut idx.repos.entry(repo.to_owned()).or_default().links;
     if links.insert(d.clone(), now_secs()).is_none() {
@@ -541,7 +697,9 @@ fn commit(idx: &mut Index, repo: &str, d: &Digest, blob: Blob) -> Vec<Path> {
 }
 
 /// Installs manifest `m` of `repo` with its body `blob`, links the refs it
-/// `borrowed`, and points `tag` at it. Returns the keys it replaced.
+/// `borrowed` and the `adopted` manifests with their refs, and points `tag`
+/// at it. Returns the keys it replaced.
+#[allow(clippy::too_many_arguments)]
 fn install(
     idx: &mut Index,
     repo: &str,
@@ -549,22 +707,26 @@ fn install(
     blob: Blob,
     borrowed: &[Digest],
     m: Manifest,
+    adopted: (Vec<(Digest, Manifest)>, BTreeSet<Digest>),
     tag: Option<(String, Id)>,
 ) -> Vec<Path> {
     let mut doomed = commit(idx, repo, d, blob);
-    for r in borrowed {
+    let (manifests, links) = adopted;
+    for r in borrowed.iter().chain(&links) {
         link(idx, repo, r);
     }
     let r = idx.repos.entry(repo.to_owned()).or_default();
-    idx.entries += 1 + m.refs.len() as u64;
-    if let Some(old) = r.manifests.insert(d.clone(), m) {
-        idx.entries -= 1 + old.refs.len() as u64;
-        let key = Key::Record {
-            repo: repo.to_owned(),
-            digest: d.clone(),
-            id: old.record,
-        };
-        doomed.push(key.path());
+    for (d, m) in std::iter::once((d.clone(), m)).chain(manifests) {
+        idx.entries += 1 + m.refs.len() as u64;
+        if let Some(old) = r.manifests.insert(d.clone(), m) {
+            idx.entries -= 1 + old.refs.len() as u64;
+            let key = Key::Record {
+                repo: repo.to_owned(),
+                digest: d,
+                id: old.record,
+            };
+            doomed.push(key.path());
+        }
     }
     if let Some((t, id)) = tag {
         let new = Tag {
@@ -883,7 +1045,8 @@ impl Store {
     }
 
     /// Starts an upload into `repo` for `owner`. `None` when [`MAX_UPLOADS`]
-    /// are open, or [`MAX_UPLOADS_PER_OWNER`] of the owner's.
+    /// are open, [`MAX_UPLOADS_PER_OWNER`] of the owner's, or
+    /// [`MAX_UPLOADS_PER_POOL`] of the repository's pool.
     pub fn start_upload(&self, repo: &str, owner: &str) -> io::Result<Option<String>> {
         let id = Id::random()?;
         let up = Upload {
@@ -897,26 +1060,34 @@ impl Store {
             size: 0,
             touched: Instant::now(),
         };
+        let pool = gc::pool_of(repo);
         let mut uploads = self.uploads();
         let mut q = self.quota();
-        let held = q.owners.entry(owner.to_owned()).or_default();
-        if uploads.len() >= MAX_UPLOADS || held.slots >= MAX_UPLOADS_PER_OWNER {
-            if *held == Held::default() {
-                q.owners.remove(owner);
-            }
+        let slots = |m: &HashMap<String, Held>, k: &str| m.get(k).map_or(0, |h| h.slots);
+        if uploads.len() >= MAX_UPLOADS
+            || slots(&q.owners, owner) >= MAX_UPLOADS_PER_OWNER
+            || slots(&q.pools, pool) >= MAX_UPLOADS_PER_POOL
+        {
             return Ok(None);
         }
-        held.slots += 1;
+        q.owners.entry(owner.to_owned()).or_default().slots += 1;
+        q.pools.entry(pool.to_owned()).or_default().slots += 1;
         let id = id.as_str().to_owned();
         uploads.insert(id.clone(), Arc::new(tokio::sync::Mutex::new(up)));
         Ok(Some(id))
     }
 
+    /// Upload bytes one owner may hold: a quarter, or one largest blob.
     fn owner_bytes(&self) -> u64 {
         let l = self.limits;
         (l.max_upload_bytes / 4)
             .max(l.max_blob)
             .min(l.max_upload_bytes)
+    }
+
+    /// Upload bytes one pool may hold: half, and never less than one owner.
+    fn pool_bytes(&self) -> u64 {
+        (self.limits.max_upload_bytes / 2).max(self.owner_bytes())
     }
 
     /// Fails with [`StoreError::Full`] when adding `add` charged bytes to
@@ -942,34 +1113,44 @@ impl Store {
         Err(StoreError::Full)
     }
 
-    /// Takes `n` more upload bytes for `owner`, or fails when the total or
-    /// the owner's share would pass its bound.
-    fn reserve(&self, owner: &str, n: u64) -> Result<(), StoreError> {
-        let max_owner = self.owner_bytes();
+    /// Takes `n` more upload bytes for an upload of `owner` into `repo`, or
+    /// fails when the total, the owner's share or the pool's share would
+    /// pass its bound.
+    fn reserve(&self, owner: &str, repo: &str, n: u64) -> Result<(), StoreError> {
+        let (max_owner, max_pool) = (self.owner_bytes(), self.pool_bytes());
+        let pool = gc::pool_of(repo);
         let mut q = self.quota();
-        let held = q.owners.get(owner).map_or(0, |o| o.bytes);
+        let bytes = |m: &HashMap<String, Held>, k: &str| m.get(k).map_or(0, |h| h.bytes);
         if q.bytes.saturating_add(n) > self.limits.max_upload_bytes
-            || held.saturating_add(n) > max_owner
+            || bytes(&q.owners, owner).saturating_add(n) > max_owner
+            || bytes(&q.pools, pool).saturating_add(n) > max_pool
         {
             return Err(StoreError::UploadSpace);
         }
         q.bytes += n;
         q.owners.entry(owner.to_owned()).or_default().bytes += n;
+        q.pools.entry(pool.to_owned()).or_default().bytes += n;
         Ok(())
     }
 
-    /// Gives back what `owner` held: `slots` uploads, `bytes` and `permits`.
-    fn release(&self, owner: &str, slots: usize, bytes: u64, permits: usize) {
+    /// Takes `n` upload bytes as [`Self::reserve`] does. When they
+    /// do not fit, it first aborts the uploads that hold bytes or a part
+    /// permit and have been idle for [`PART_IDLE`], then tries once more.
+    async fn reserve_or_expire(&self, owner: &str, repo: &str, n: u64) -> Result<(), StoreError> {
+        if self.reserve(owner, repo, n).is_ok() {
+            return Ok(());
+        }
+        self.expire_where(|u| u.holds() && u.touched.elapsed() >= PART_IDLE)
+            .await;
+        self.reserve(owner, repo, n)
+    }
+
+    /// Gives back what `up` held: `slots` uploads, `bytes` and `permits`.
+    fn release(&self, up: &Upload, slots: usize, bytes: u64, permits: usize) {
         let mut q = self.quota();
         q.bytes = q.bytes.saturating_sub(bytes);
-        if let Some(o) = q.owners.get_mut(owner) {
-            o.slots = o.slots.saturating_sub(slots);
-            o.bytes = o.bytes.saturating_sub(bytes);
-            o.permits = o.permits.saturating_sub(permits);
-            if *o == Held::default() {
-                q.owners.remove(owner);
-            }
-        }
+        give_back(&mut q.owners, &up.owner, slots, bytes, permits);
+        give_back(&mut q.pools, gc::pool_of(&up.repo), slots, bytes, 0);
     }
 
     /// Ends `up`: gives back its slot, bytes and permit, drops its buffer,
@@ -977,7 +1158,7 @@ impl Store {
     fn end(&self, up: &mut Upload) -> Option<Box<dyn MultipartUpload>> {
         let permits = usize::from(up.permit.take().is_some());
         up.buf = Vec::new();
-        self.release(&up.owner, 1, up.size, permits);
+        self.release(up, 1, up.size, permits);
         up.part.take()
     }
 
@@ -1083,9 +1264,9 @@ impl Store {
                 return Err(StoreError::TooLarge(self.limits.max_blob));
             }
             let n = chunk.len() as u64;
-            self.reserve(&up.owner, n)?;
+            self.reserve_or_expire(&up.owner, &up.repo, n).await?;
             if let Err(e) = self.write(up, &chunk).await {
-                self.release(&up.owner, 0, n, 0);
+                self.release(up, 0, n, 0);
                 return Err(e);
             }
             up.hasher.update(&chunk);
@@ -1208,7 +1389,10 @@ impl Store {
     /// references must already be linked in `repo`, or in `fallback`, the
     /// trusted repository that a branch repository reads through: such a blob
     /// is then linked into `repo` too, so the branch cache holds everything it
-    /// references. The check runs before anything is written and again under
+    /// references. A manifest of `fallback` that it reaches, such as a child
+    /// of an image index, is copied into `repo` with a record of its own, and
+    /// so on down, so the branch keeps the whole tree once the trusted scope
+    /// evicts it. The check runs before anything is written and again under
     /// the lock that installs the manifest.
     pub async fn put_manifest(
         &self,
@@ -1239,37 +1423,33 @@ impl Store {
         let size = body.len() as u64;
         let check = |idx: &Index, refs: &[Digest]| {
             let borrowed = borrowed(idx, repo, fallback, refs)?;
-            self.room(idx, idx.manifest_charge(repo, &d, size, refs, tag_name))?;
-            Ok::<_, StoreError>(borrowed)
+            let adopted = adopted(idx, repo, fallback, refs)?;
+            let charge = idx.manifest_charge(repo, &d, size, refs, tag_name);
+            self.room(idx, charge.saturating_add(adopted.charge()))?;
+            Ok::<_, StoreError>((borrowed, adopted))
         };
-        check(&self.index(), &refs)?;
+        let (_, first) = check(&self.index(), &refs)?;
 
-        let now = now_secs();
+        let (now, branch) = (now_secs(), fallback.is_some());
+        let record = |media, refs| Manifest::new(media, refs, now, branch);
         let data_id = Id::random()?;
-        let m = Manifest {
-            media_type,
-            refs,
-            last_used: now,
-            persisted: now,
-            record: Id::random()?,
-        };
+        let m = record(media_type, refs)?;
+        let copies = first
+            .manifests
+            .into_iter()
+            .map(|(c, media, refs)| Ok((c, record(media, refs)?)))
+            .collect::<io::Result<Vec<_>>>()?;
         let tag = match reference {
             Reference::Tag(t) => Some((t.clone(), Id::random()?)),
             Reference::Digest(_) => None,
         };
         let data = Key::Data(data_id.clone()).path();
-        let mut rest = vec![
-            (Key::Marker(d.clone(), data_id.clone()).path(), Bytes::new()),
-            (
-                Key::Record {
-                    repo: repo.to_owned(),
-                    digest: d.clone(),
-                    id: m.record.clone(),
-                }
-                .path(),
-                Bytes::from(m.record_text()),
-            ),
-        ];
+        let mut rest = vec![(Key::Marker(d.clone(), data_id.clone()).path(), Bytes::new())];
+        rest.extend(
+            std::iter::once((&d, &m))
+                .chain(copies.iter().map(|(c, cm)| (c, cm)))
+                .map(|(c, cm)| (record_key(repo, c, cm), Bytes::from(cm.record_text()))),
+        );
         if let Some((t, id)) = &tag {
             let key = Key::Tag {
                 repo: repo.to_owned(),
@@ -1282,14 +1462,15 @@ impl Store {
         let keys: Vec<Path> = std::iter::once(data.clone())
             .chain(rest.iter().map(|(k, _)| k.clone()))
             .collect();
-        // The data first, so a marker never names a missing object.
+        // The data first, so a marker never names a missing object. Then
+        // the rest, [`RECORD_IO`] at a time: copied records can be many.
         let written = async {
             self.os.put(&data, PutPayload::from(body.clone())).await?;
-            futures::future::try_join_all(
-                rest.into_iter()
-                    .map(|(k, b)| async move { self.os.put(&k, PutPayload::from(b)).await }),
-            )
-            .await
+            stream::iter(rest)
+                .map(|(k, b)| async move { self.os.put(&k, PutPayload::from(b)).await })
+                .buffer_unordered(RECORD_IO)
+                .try_collect::<Vec<_>>()
+                .await
         }
         .await;
         if let Err(e) = written {
@@ -1299,11 +1480,22 @@ impl Store {
 
         let (outcome, doomed) = {
             let mut idx = self.index();
-            match check(&idx, &m.refs) {
+            let ready = check(&idx, &m.refs)
+                .and_then(|(borrowed, fresh)| Ok((borrowed, fresh.take(repo, copies)?)));
+            match ready {
                 Err(e) => (Err(e), keys),
-                Ok(borrowed) => {
+                Ok((borrowed, (keep, links, mut doomed))) => {
                     let blob = Blob { size, id: data_id };
-                    let doomed = install(&mut idx, repo, &d, blob, &borrowed, m, tag);
+                    doomed.extend(install(
+                        &mut idx,
+                        repo,
+                        &d,
+                        blob,
+                        &borrowed,
+                        m,
+                        (keep, links),
+                        tag,
+                    ));
                     (Ok(()), doomed)
                 }
             }
@@ -1336,13 +1528,13 @@ impl Store {
     }
 
     /// Deletes uploads that no request holds and that have been idle for
-    /// `max_age`, or for [`PART_IDLE`] while holding a part permit. Returns
-    /// how many.
+    /// `max_age`, or for [`PART_IDLE`] while holding received bytes or a part
+    /// permit. Returns how many.
     pub async fn expire_uploads(&self, max_age: Duration) -> usize {
         let part_idle = PART_IDLE.min(max_age);
         self.expire_where(|u| {
             let idle = u.touched.elapsed();
-            idle >= max_age || (u.permit.is_some() && idle >= part_idle)
+            idle >= max_age || (u.holds() && idle >= part_idle)
         })
         .await
     }
@@ -1688,12 +1880,22 @@ mod tests {
             last_used: 42,
             persisted: 42,
             record: Id::random().unwrap(),
+            branch: false,
         };
         let back = Manifest::parse_record(&m.record_text(), m.record.clone()).unwrap();
         assert_eq!(
-            (back.media_type, back.refs, back.last_used),
-            (m.media_type, m.refs, m.last_used)
+            (&back.media_type, &back.refs, back.last_used, back.branch),
+            (&m.media_type, &m.refs, m.last_used, false)
         );
+        // A branch scope's record says so; a record without the line is trusted.
+        let branch = Manifest {
+            branch: true,
+            ..m.clone()
+        };
+        let text = branch.record_text();
+        assert_eq!(text.lines().nth(2), Some(BRANCH_LINE));
+        let back = Manifest::parse_record(&text, m.record.clone()).unwrap();
+        assert_eq!((back.refs, back.branch), (m.refs.clone(), true));
         for bad in ["", "\n1\n", "x\nnot a time\n", "x\n1\nsha256:00\n"] {
             assert!(
                 Manifest::parse_record(bad, m.record.clone()).is_none(),
@@ -1834,6 +2036,48 @@ mod tests {
             kept > 0 && kept * gc::ENTRY_COST + store.stats().bytes <= budget,
             "{kept}"
         );
+        assert_eq!(store.keys(), store.listed().await);
+    }
+
+    /// A branch index over many trusted manifests copies each one with a
+    /// record of its own, but writes at most [`RECORD_IO`] records at once.
+    #[tokio::test]
+    async fn adopted_records_are_written_a_bounded_number_at_once() {
+        let probe = Arc::new(Probe::new(Arc::new(InMemory::new())));
+        let store = Store::open(probe.clone(), LIMITS, Parts::Buffered)
+            .await
+            .unwrap();
+        let mut children = Vec::new();
+        for i in 0..3 * RECORD_IO {
+            let body = Bytes::from(format!(r#"{{"mediaType":"x/y","n":{i}}}"#));
+            let d = Digest::of(&body);
+            let at = Reference::Digest(d.clone());
+            store
+                .put_manifest("ns/p/app", None, &at, None, body)
+                .await
+                .unwrap();
+            children
+                .push(serde_json::json!({"mediaType": "x/y", "digest": d.to_string(), "size": 1}));
+        }
+        let index = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": children,
+        }))
+        .unwrap();
+        store
+            .put_manifest(
+                "ns/p/br",
+                Some("ns/p/app"),
+                &Reference::Tag("main".into()),
+                None,
+                Bytes::from(index),
+            )
+            .await
+            .unwrap();
+        let copies = store.index().repos["ns/p/br"].manifests.len();
+        assert_eq!(copies, 3 * RECORD_IO + 1);
+        assert!(probe.peak_puts() <= RECORD_IO, "{}", probe.peak_puts());
         assert_eq!(store.keys(), store.listed().await);
     }
 

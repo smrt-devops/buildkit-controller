@@ -415,14 +415,23 @@ jobs:
           \`\`\`sh
           cosign verify ${IMAGE}@${DIGEST} \\
             --certificate-identity https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/${REF_NAME} \\
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com
-          gh attestation verify oci://${IMAGE}@${DIGEST} -R ${REPO}
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \\
+            --certificate-github-workflow-trigger push \\
+            --certificate-github-workflow-ref refs/tags/${REF_NAME}
+          gh attestation verify oci://${IMAGE}@${DIGEST} -R ${REPO} \\
+            --signer-workflow ${REPO}/.github/workflows/release.yml --source-ref refs/tags/${REF_NAME}
           cosign verify ${CHART}@${CHART_DIGEST} \\
             --certificate-identity https://github.com/${REPO}/.github/workflows/release.yml@refs/tags/${REF_NAME} \\
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com
-          gh attestation verify oci://${CHART}@${CHART_DIGEST} -R ${REPO}
-          gh attestation verify buildkit-controller-${REF_NAME#v}.tgz -R ${REPO}
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \\
+            --certificate-github-workflow-trigger push \\
+            --certificate-github-workflow-ref refs/tags/${REF_NAME}
+          gh attestation verify oci://${CHART}@${CHART_DIGEST} -R ${REPO} \\
+            --signer-workflow ${REPO}/.github/workflows/release.yml --source-ref refs/tags/${REF_NAME}
+          gh attestation verify buildkit-controller-${REF_NAME#v}.tgz -R ${REPO} \\
+            --signer-workflow ${REPO}/.github/workflows/release.yml --source-ref refs/tags/${REF_NAME}
           \`\`\`
+
+          Also check that the commit the tag points at is on main, for example with \`git merge-base --is-ancestor <commit> origin/main\`. The release gate runs inside this workflow, so the check is yours to make.
           NOTES
       # The docs workflow publishes this book at /<tag>/ once the run finishes.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
