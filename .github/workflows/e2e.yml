@@ -20,7 +20,7 @@ jobs:
   # One kind cluster and one end-to-end build through the chart. The full kind sweep runs
   # locally before a release (.github/workflows/README.md). The suite log is kept as an artifact.
   e2e:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     # The test image needs no LTO or single codegen unit: this cuts the warm compile from about
     # 5 minutes to 2. The release workflow builds the shipped binary with the full profile.
@@ -51,7 +51,7 @@ jobs:
   # examples/*.yaml against the CRDs in a real API server, so a field rename that breaks the files
   # the README tells users to apply fails here.
   examples:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
