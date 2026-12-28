@@ -13,7 +13,7 @@ env:
 jobs:
   gate:
     name: Gate (tag on main with green CI)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       actions: read
@@ -78,7 +78,7 @@ jobs:
   docs:
     name: Build the docs of the tag
     needs: gate
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     steps:
@@ -165,7 +165,7 @@ jobs:
   index:
     name: Create index under a pending tag
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       packages: write
@@ -213,7 +213,7 @@ jobs:
   scan:
     name: Scan the unsigned digest (${{ matrix.arch }})
     needs: index
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     strategy:
       fail-fast: true
       matrix:
@@ -272,7 +272,7 @@ jobs:
   sign:
     name: Sign, SBOM, provenance
     needs: [index, scan]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       packages: write # cosign pushes signatures and attestations next to the image
@@ -284,7 +284,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign index and per-arch manifests (keyless, GitHub OIDC)
         env:
           DIGEST: ${{ needs.index.outputs.digest }}
@@ -312,7 +312,7 @@ jobs:
   tag:
     name: Publish version and sha tags
     needs: [index, sign]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       packages: write
@@ -336,7 +336,7 @@ jobs:
   helm:
     name: Package Helm chart
     needs: [index, tag, docs]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write # create the release and upload assets
       packages: write # push the OCI chart
@@ -384,7 +384,7 @@ jobs:
           digest="$(sed -n 's/^Digest: //p' push.log)"
           case "$digest" in sha256:????????????????????????????????????????????????????????????????) ;; *) echo "::error::no chart digest in helm push output"; exit 1 ;; esac
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign the OCI chart (keyless, GitHub OIDC)
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
